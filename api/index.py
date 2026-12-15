@@ -1042,6 +1042,22 @@ async def debug_instances(video_id: str = "aqz-KE-bpKQ"):
     with ThreadPoolExecutor(max_workers=10) as ex:
         results = list(ex.map(lambda j: probe(j[0], j[1]), jobs))
 
+    # Can this host reach the instance's stream proxy endpoints (which
+    # re-serve media through the instance, bypassing googlevideo IP binding)?
+    proxy = {}
+    for label, purl in (
+        ("latest_version_140", f"https://yt.chocolatemoo53.com/latest_version?id={vid}&itag=140"),
+        ("dash_manifest", f"https://yt.chocolatemoo53.com/api/manifest/dash/id/{vid}"),
+    ):
+        try:
+            import urllib.request as _u2
+            req = _u2.Request(purl, headers={"User-Agent": DEFAULT_USER_AGENT, "Range": "bytes=0-1023"})
+            with _u2.urlopen(req, timeout=15) as resp:
+                resp.read(64)
+                proxy[label] = resp.status
+        except Exception as e:
+            proxy[label] = f"FAIL: {str(e)[:120]}"
+
     # Can this host fetch googlevideo *media* (not the player API) at all?
     # Resolves a video YouTube does not gate from here, then range-fetches
     # one media URL -- tells us if browser-resolved URLs can be downloaded
@@ -1062,7 +1078,7 @@ async def debug_instances(video_id: str = "aqz-KE-bpKQ"):
             gv["fetch_status"] = "no-googlevideo-format"
     except Exception as e:
         gv["error"] = str(e)[:200]
-    return {"video_id": vid, "results": results, "googlevideo_fetch": gv}
+    return {"video_id": vid, "results": results, "googlevideo_fetch": gv, "instance_proxy_fetch": proxy}
 
 
 @app.post("/api/video/direct-stream")
