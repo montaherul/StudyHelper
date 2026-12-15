@@ -30,7 +30,10 @@ from pdf.generator import PdfGenerator
 from utils.filesystem import ensure_dir, sanitize_filename
 from utils.logger import logger
 from utils.time_utils import seconds_to_hms, parse_timestamp_str
-from video.downloader import VideoDownloader, detect_platform, DEFAULT_USER_AGENT, find_default_cookies_file
+from video.downloader import (
+    VideoDownloader, detect_platform, DEFAULT_USER_AGENT, find_default_cookies_file,
+    apply_cookie_options, extract_info_with_cookie_fallback,
+)
 from video.ffmpeg_finder import get_ffmpeg_path
 import yt_dlp
 
@@ -429,19 +432,16 @@ def extract_slides_from_video_or_stream(
     if cookies and cookies.strip():
         cookies_tmp = Path(tempfile.gettempdir()) / f"cookies_{uuid.uuid4().hex[:8]}.txt"
         cookies_tmp.write_text(cookies.strip(), encoding="utf-8")
-        ydl_opts["cookiefile"] = str(cookies_tmp)
         cookies_tmp_path = cookies_tmp
-    elif browser_name:
-        ydl_opts["cookiesfrombrowser"] = (browser_name,)
-    else:
-        default_cookies = find_default_cookies_file()
-        if default_cookies and default_cookies.exists():
-            ydl_opts["cookiefile"] = str(default_cookies)
+    # NEVER set cookiesfrombrowser blindly: on Vercel/serverless there is no
+    # Chrome profile, and yt-dlp aborts ("could not find chrome cookies
+    # database"). apply_cookie_options skips it when the DB is absent here
+    # and falls back to the bundled default cookiefile.
+    apply_cookie_options(ydl_opts, cookies_path=cookies_tmp_path, cookies_browser=browser_name)
 
     info: Dict[str, Any] = {}
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False) or {}
+        info = extract_info_with_cookie_fallback(url, ydl_opts)
     except Exception as e:
         logger.warning(f"yt-dlp probe notice for {url}: {e}")
     finally:
@@ -798,18 +798,15 @@ async def analyze_video(req: AnalyzeRequest):
             "geo_bypass": True,
         }
 
-        # Configure cookies authentication (provided, browser profile, or cloud default)
+        # Configure cookies authentication (provided, browser profile, or cloud default).
+        # Browser cookies are only used if that browser's DB exists on this
+        # host -- on Vercel/serverless it never does, and yt-dlp would abort
+        # with "could not find chrome cookies database" (the reported 500).
         if req.cookies and req.cookies.strip():
             cookies_tmp = Path(tempfile.gettempdir()) / f"cookies_{uuid.uuid4().hex[:8]}.txt"
             cookies_tmp.write_text(req.cookies.strip(), encoding="utf-8")
-            ydl_opts["cookiefile"] = str(cookies_tmp)
             cookies_tmp_path = cookies_tmp
-        elif req.browser_name:
-            ydl_opts["cookiesfrombrowser"] = (req.browser_name,)
-        else:
-            default_cookies = find_default_cookies_file()
-            if default_cookies and default_cookies.exists():
-                ydl_opts["cookiefile"] = str(default_cookies)
+        apply_cookie_options(ydl_opts, cookies_path=cookies_tmp_path, cookies_browser=req.browser_name)
 
         ydl_opts["extractor_args"] = {
             "youtube": {
@@ -824,8 +821,7 @@ async def analyze_video(req: AnalyzeRequest):
             "Sec-Fetch-Mode": "navigate",
         }
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info = extract_info_with_cookie_fallback(url, ydl_opts)
 
         if not info:
             raise HTTPException(status_code=422, detail="Could not extract video stream metadata from this URL.")
@@ -1009,21 +1005,15 @@ async def get_direct_stream(req: DirectStreamRequest):
             },
         }
 
-        # Configure cookies authentication
+        # Configure cookies authentication (see analyze_video: never require
+        # a browser cookie DB that does not exist on this host)
         if req.cookies and req.cookies.strip():
             cookies_tmp = Path(tempfile.gettempdir()) / f"cookies_{uuid.uuid4().hex[:8]}.txt"
             cookies_tmp.write_text(req.cookies.strip(), encoding="utf-8")
-            ydl_opts["cookiefile"] = str(cookies_tmp)
             cookies_tmp_path = cookies_tmp
-        elif req.browser_name:
-            ydl_opts["cookiesfrombrowser"] = (req.browser_name,)
-        else:
-            default_cookies = find_default_cookies_file()
-            if default_cookies and default_cookies.exists():
-                ydl_opts["cookiefile"] = str(default_cookies)
+        apply_cookie_options(ydl_opts, cookies_path=cookies_tmp_path, cookies_browser=req.browser_name)
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info = extract_info_with_cookie_fallback(url, ydl_opts)
 
         stream_details = extract_stream_urls(info)
         stream_url = stream_details.get("direct_stream_url") or stream_details.get("best_video_url") or info.get("url")

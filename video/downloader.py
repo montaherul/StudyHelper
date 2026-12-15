@@ -14,6 +14,7 @@ Supports video/audio downloads, clipping, and metadata extraction across:
 
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import Dict, Any, Optional, Callable, List
@@ -79,6 +80,166 @@ def find_default_cookies_file() -> Optional[Path]:
             return bundled.resolve()
 
     return None
+
+
+# ================= BROWSER-COOKIES SAFETY =================
+# `cookiesfrombrowser` makes yt-dlp abort with
+#   "ERROR: could not find chrome cookies database in ..."
+# when the named browser/profile does not exist on this host -- which is
+# ALWAYS the case on serverless hosts (Vercel/sandbox: no user browser
+# profile at all, e.g. /home/sbx_user1051/.config/google-chrome) and
+# often on headless/CI machines. A missing browser DB must therefore
+# never be fatal: skip it and fall back to cookiefile / no cookies.
+
+_SERVERLESS_ENV_VARS = (
+    "VERCEL", "VERCEL_ENV", "AWS_EXECUTION_ENV", "AWS_LAMBDA_FUNCTION_NAME",
+    "FUNCTIONS_WORKER_RUNTIME", "NETLIFY", "RAILWAY_ENVIRONMENT",
+    "FLY_APP_NAME", "K_SERVICE", "SANDBOX",
+)
+
+
+def is_serverless_environment() -> bool:
+    """True on Vercel/AWS/etc. where no local browser profile can exist."""
+    return any(os.environ.get(k) for k in _SERVERLESS_ENV_VARS)
+
+
+def _chromium_cookie_candidates(base: Path) -> List[Path]:
+    return [
+        base / "Default" / "Cookies",
+        base / "Default" / "Network" / "Cookies",
+        base / "Cookies",
+    ]
+
+
+def _browser_cookie_db_candidates(browser: Any) -> List[Path]:
+    """Known cookie-DB locations for `browser` on this OS (best effort)."""
+    name = browser[0] if isinstance(browser, (tuple, list)) and browser else browser
+    name = str(name or "").strip().lower()
+    home = Path.home()
+    candidates: List[Path] = []
+
+    if sys.platform.startswith("win"):
+        local = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
+        roaming = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
+        bases = {
+            "chrome": local / "Google" / "Chrome" / "User Data",
+            "chromium": local / "Chromium" / "User Data",
+            "edge": local / "Microsoft" / "Edge" / "User Data",
+            "brave": local / "BraveSoftware" / "Brave-Browser" / "User Data",
+            "vivaldi": local / "Vivaldi" / "User Data",
+            "opera": roaming / "Opera Software" / "Opera Stable",
+        }
+        if name in bases:
+            candidates += _chromium_cookie_candidates(bases[name])
+        elif name == "firefox":
+            candidates += list((roaming / "Mozilla" / "Firefox" / "Profiles").glob("*/cookies.sqlite"))
+    elif sys.platform == "darwin":
+        app_support = home / "Library" / "Application Support"
+        bases = {
+            "chrome": app_support / "Google" / "Chrome",
+            "chromium": app_support / "Chromium",
+            "edge": app_support / "Microsoft Edge",
+            "brave": app_support / "BraveSoftware" / "Brave-Browser",
+            "opera": app_support / "com.operasoftware.Opera",
+            "vivaldi": app_support / "Vivaldi",
+        }
+        if name in bases:
+            candidates += _chromium_cookie_candidates(bases[name])
+        elif name == "firefox":
+            candidates += list((app_support / "Firefox" / "Profiles").glob("*/cookies.sqlite"))
+        elif name == "safari":
+            candidates.append(home / "Library" / "Containers" / "com.apple.Safari" / "Data" / "Library" / "Cookies" / "Cookies.binarycookies")
+    else:  # linux and other *nix
+        config = Path(os.environ.get("XDG_CONFIG_HOME", str(home / ".config")))
+        bases = {
+            "chrome": config / "google-chrome",
+            "chromium": config / "chromium",
+            "edge": config / "microsoft-edge",
+            "brave": config / "BraveSoftware" / "Brave-Browser",
+            "opera": config / "opera",
+            "vivaldi": config / "vivaldi",
+        }
+        if name in bases:
+            candidates += _chromium_cookie_candidates(bases[name])
+        elif name == "firefox":
+            candidates += list((home / ".mozilla" / "firefox").glob("*/cookies.sqlite"))
+            candidates += list((home / "snap" / "firefox" / "common" / ".mozilla" / "firefox").glob("*/cookies.sqlite"))
+    return candidates
+
+
+def browser_cookies_available(browser: Any) -> Optional[bool]:
+    """
+    True/False if we can tell whether `browser`'s cookie DB exists here,
+    None if unknown (caller may try, with retry fallback). Always False
+    on serverless hosts (no user browser profile can exist there).
+    """
+    if not browser:
+        return False
+    if is_serverless_environment():
+        return False
+    candidates = _browser_cookie_db_candidates(browser)
+    if not candidates:
+        return None
+    return any(p.exists() for p in candidates)
+
+
+def is_missing_browser_cookies_error(exc: BaseException) -> bool:
+    """Matches yt-dlp's fatal 'could not find chrome cookies database' error."""
+    msg = str(exc).lower()
+    return "cookies database" in msg and "could not find" in msg
+
+
+def apply_cookie_options(
+    ydl_opts: Dict[str, Any],
+    cookies_path: Optional[Path | str] = None,
+    cookies_browser: Any = None,
+) -> None:
+    """
+    Resolve yt-dlp cookie options without ever requiring a browser DB:
+    explicit cookiefile > browser (only if its DB exists) > bundled default.
+    Strips `cookiesfrombrowser` (with a warning) instead of letting
+    yt-dlp abort when the browser/profile is absent (e.g. on Vercel).
+    """
+    ydl_opts.pop("cookiesfrombrowser", None)
+    if cookies_path and Path(cookies_path).exists():
+        ydl_opts["cookiefile"] = str(Path(cookies_path).resolve())
+        return
+    ydl_opts.pop("cookiefile", None)
+    if cookies_browser:
+        if browser_cookies_available(cookies_browser) is not False:
+            ydl_opts["cookiesfrombrowser"] = (
+                (cookies_browser,) if isinstance(cookies_browser, str) else tuple(cookies_browser)
+            )
+            return
+        logger.warning(
+            f"Skipping cookiesfrombrowser={cookies_browser!r}: no browser cookie "
+            "database on this host (serverless/headless); falling back to default cookies.txt."
+        )
+    default_cookies = find_default_cookies_file()
+    if default_cookies and Path(default_cookies).exists():
+        ydl_opts["cookiefile"] = str(Path(default_cookies).resolve())
+
+
+def extract_info_with_cookie_fallback(url: str, ydl_opts: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    extract_info() that retries once without `cookiesfrombrowser` (falling
+    back to the bundled default cookiefile) if yt-dlp aborts because the
+    browser cookie DB is missing -- belt-and-braces for paths our
+    pre-check could not predict.
+    """
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            return ydl.extract_info(url, download=False) or {}
+    except Exception as e:
+        if "cookiesfrombrowser" in ydl_opts and is_missing_browser_cookies_error(e):
+            logger.warning(f"Browser cookies unavailable ({e}); retrying without them: {url}")
+            ydl_opts.pop("cookiesfrombrowser", None)
+            default_cookies = find_default_cookies_file()
+            if default_cookies and Path(default_cookies).exists():
+                ydl_opts["cookiefile"] = str(Path(default_cookies).resolve())
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                return ydl.extract_info(url, download=False) or {}
+        raise
 
 
 def detect_platform(url: str) -> Dict[str, Any]:
@@ -297,76 +458,71 @@ class VideoDownloader:
         elif ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_dir).resolve())
 
-        # Resolve cookies
-        resolved_cookies = cookies_path or find_default_cookies_file()
-        if resolved_cookies and Path(resolved_cookies).exists():
-            ydl_opts["cookiefile"] = str(Path(resolved_cookies).resolve())
-        elif cookies_browser:
-            ydl_opts["cookiesfrombrowser"] = (cookies_browser,)
+        # Resolve cookies (browser DB only if it actually exists on this host)
+        apply_cookie_options(ydl_opts, cookies_path=cookies_path, cookies_browser=cookies_browser)
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            try:
-                info = ydl.extract_info(url, download=False)
-            except Exception as e:
-                err_str = str(e)
-                if "Private" in err_str or "Sign in" in err_str or "login" in err_str.lower() or "checkpoint" in err_str.lower():
-                    raise RuntimeError(
-                        f"Authentication required: This content is private, restricted, or requires login.\n"
-                        f"Please provide your cookies.txt or select your browser above.\nDetails: {err_str}"
-                    )
-                raise RuntimeError(f"Could not retrieve video stream: {err_str}")
+        try:
+            info = extract_info_with_cookie_fallback(url, ydl_opts)
+        except Exception as e:
+            err_str = str(e)
+            if "Private" in err_str or "Sign in" in err_str or "login" in err_str.lower() or "checkpoint" in err_str.lower():
+                raise RuntimeError(
+                    f"Authentication required: This content is private, restricted, or requires login.\n"
+                    f"Please provide your cookies.txt or select your browser above.\nDetails: {err_str}"
+                )
+            raise RuntimeError(f"Could not retrieve video stream: {err_str}")
 
-            if not info:
-                raise ValueError("Could not extract video information from the provided URL.")
+        if not info:
+            raise ValueError("Could not extract video information from the provided URL.")
 
-            duration = float(info.get("duration") or 0.0)
-            formats_raw = info.get("formats", [])
+        duration = float(info.get("duration") or 0.0)
+        formats_raw = info.get("formats", [])
 
-            # Extract distinct resolution options
-            available_resolutions = set()
-            for f in formats_raw:
-                h = f.get("height")
-                if h and isinstance(h, int):
-                    available_resolutions.add(h)
-            sorted_res = sorted(list(available_resolutions), reverse=True)
+        # Extract distinct resolution options
+        available_resolutions = set()
+        for f in formats_raw:
+            h = f.get("height")
+            if h and isinstance(h, int):
+                available_resolutions.add(h)
+        sorted_res = sorted(list(available_resolutions), reverse=True)
 
-            # Determine privacy badge
-            availability = info.get("availability") or "public"
-            if info.get("is_private"):
-                availability = "private"
-            elif info.get("is_unlisted") or info.get("view_count") is None:
-                availability = "unlisted"
+        # Determine privacy badge
+        availability = info.get("availability") or "public"
+        if info.get("is_private"):
+            availability = "private"
+        elif info.get("is_unlisted") or info.get("view_count") is None:
+            availability = "unlisted"
 
-            title_val = info.get("title") or info.get("description") or "Untitled Media"
-            if len(title_val) > 100:
-                title_val = title_val[:100]
+        title_val = info.get("title") or info.get("description") or "Untitled Media"
+        if len(title_val) > 100:
+            title_val = title_val[:100]
 
-            uploader_val = (
-                info.get("uploader")
-                or info.get("channel")
-                or info.get("creator")
-                or info.get("uploader_id")
-                or "Unknown Creator"
-            )
+        uploader_val = (
+            info.get("uploader")
+            or info.get("channel")
+            or info.get("creator")
+            or info.get("uploader_id")
+            or "Unknown Creator"
+        )
 
-            platform_meta = detect_platform(url)
+        platform_meta = detect_platform(url)
 
-            return {
-                "id": info.get("id", ""),
-                "title": title_val,
-                "duration": duration,
-                "duration_hms": seconds_to_hms(duration) if duration > 0 else "Live / Unknown",
-                "uploader": uploader_val,
-                "description": (info.get("description") or "")[:500],
-                "thumbnail": info.get("thumbnail") or "",
-                "view_count": info.get("view_count", 0),
-                "url": url,
-                "upload_date": info.get("upload_date", ""),
-                "availability": availability,
-                "available_resolutions": sorted_res,
-                "cookies_used": bool(resolved_cookies or cookies_browser),
-                "platform": platform_meta,
-            }
+        return {
+            "id": info.get("id", ""),
+            "title": title_val,
+            "duration": duration,
+            "duration_hms": seconds_to_hms(duration) if duration > 0 else "Live / Unknown",
+            "uploader": uploader_val,
+            "description": (info.get("description") or "")[:500],
+            "thumbnail": info.get("thumbnail") or "",
+            "view_count": info.get("view_count", 0),
+            "url": url,
+            "upload_date": info.get("upload_date", ""),
+            "availability": availability,
+            "available_resolutions": sorted_res,
+            "cookies_used": bool(ydl_opts.get("cookiefile") or ydl_opts.get("cookiesfrombrowser")),
+            "platform": platform_meta,
+        }
 
     @staticmethod
     def download_media(
@@ -477,14 +633,14 @@ class VideoDownloader:
         elif ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_dir).resolve())
 
-        # Cookies configuration (Crucial for Instagram, Facebook, TikTok, private YouTube)
-        resolved_cookies = cookies_path or find_default_cookies_file()
-        if resolved_cookies and Path(resolved_cookies).exists():
-            ydl_opts["cookiefile"] = str(Path(resolved_cookies).resolve())
-            logger.info(f"Using cookies file: {resolved_cookies}")
-        elif cookies_browser:
-            ydl_opts["cookiesfrombrowser"] = (cookies_browser,)
-            logger.info(f"Using cookies from browser: {cookies_browser}")
+        # Cookies configuration (Crucial for Instagram, Facebook, TikTok, private YouTube).
+        # NOTE: an explicit cookies_path now wins over the browser (previously
+        # a bundled default cookiefile shadowed an explicitly chosen browser).
+        apply_cookie_options(ydl_opts, cookies_path=cookies_path, cookies_browser=cookies_browser)
+        if ydl_opts.get("cookiefile"):
+            logger.info(f"Using cookies file: {ydl_opts['cookiefile']}")
+        elif ydl_opts.get("cookiesfrombrowser"):
+            logger.info(f"Using cookies from browser: {ydl_opts['cookiesfrombrowser']}")
 
         # Configure Mode & Formats with universal multi-platform fallback
         target_container = container.lower() if container else "mp4"
@@ -573,10 +729,23 @@ class VideoDownloader:
         platform_info = detect_platform(url)
         logger.info(f"Starting download: Platform={platform_info['name']} URL={url} Mode={mode} Preset={format_preset}")
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            res_code = ydl.download([url])
-            if res_code != 0:
-                raise RuntimeError(f"Download failed with exit code {res_code}")
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                res_code = ydl.download([url])
+                if res_code != 0:
+                    raise RuntimeError(f"Download failed with exit code {res_code}")
+        except Exception as e:
+            if not ("cookiesfrombrowser" in ydl_opts and is_missing_browser_cookies_error(e)):
+                raise
+            logger.warning(f"Browser cookies unavailable ({e}); retrying download without them.")
+            ydl_opts.pop("cookiesfrombrowser", None)
+            default_cookies = find_default_cookies_file()
+            if default_cookies and Path(default_cookies).exists():
+                ydl_opts["cookiefile"] = str(Path(default_cookies).resolve())
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                res_code = ydl.download([url])
+                if res_code != 0:
+                    raise RuntimeError(f"Download failed with exit code {res_code}")
 
         # Locate the downloaded file (Strictly ignoring temporary files)
         downloaded = downloaded_file_path[0]

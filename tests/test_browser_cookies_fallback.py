@@ -1,0 +1,101 @@
+"""
+Regression tests for: "could not find chrome cookies database in
+/home/sbx_user1051/.config/google-chrome" (HTTP 500 on /api/video/analyze).
+
+The web UI used to always send browser_name='chrome', and the server
+passed it straight to yt-dlp as cookiesfrombrowser. On serverless hosts
+there is no browser profile, so yt-dlp aborted. Browser cookies must
+be skipped (falling back to cookiefile / nothing) when the cookie DB
+does not exist on the host running the code.
+"""
+
+import os
+import unittest
+from unittest import mock
+
+import video.downloader as downloader
+from video.downloader import (
+    apply_cookie_options,
+    browser_cookies_available,
+    extract_info_with_cookie_fallback,
+    is_missing_browser_cookies_error,
+)
+
+CHROME_COOKIES_ERROR = (
+    'ERROR: could not find chrome cookies database in '
+    '"/home/sbx_user1051/.config/google-chrome"'
+)
+
+
+class TestMissingBrowserCookiesError(unittest.TestCase):
+    def test_matches_reported_error(self):
+        self.assertTrue(is_missing_browser_cookies_error(Exception(CHROME_COOKIES_ERROR)))
+
+    def test_does_not_match_unrelated_errors(self):
+        self.assertFalse(is_missing_browser_cookies_error(Exception("Video unavailable")))
+        self.assertFalse(is_missing_browser_cookies_error(Exception("Sign in to confirm")))
+
+
+class TestApplyCookieOptions(unittest.TestCase):
+    def test_serverless_never_uses_browser_cookies(self):
+        """With VERCEL set, browser_name='chrome' must not reach yt-dlp."""
+        with mock.patch.dict(os.environ, {"VERCEL": "1"}):
+            self.assertFalse(browser_cookies_available("chrome"))
+            opts = {}
+            apply_cookie_options(opts, cookies_browser="chrome")
+            self.assertNotIn("cookiesfrombrowser", opts)
+            # Falls back to the bundled default cookiefile instead of dying.
+            self.assertIn("cookiefile", opts)
+            self.assertTrue(os.path.exists(opts["cookiefile"]))
+
+    def test_explicit_cookiefile_wins_over_browser(self):
+        with mock.patch.dict(os.environ, {"VERCEL": "1"}):
+            opts = {}
+            apply_cookie_options(
+                opts, cookies_path=downloader.find_default_cookies_file(),
+                cookies_browser="chrome",
+            )
+            self.assertNotIn("cookiesfrombrowser", opts)
+            self.assertIn("cookiefile", opts)
+
+    def test_no_cookies_at_all_is_safe(self):
+        with mock.patch.dict(os.environ, {"VERCEL": "1"}):
+            opts = {"cookiesfrombrowser": ("chrome",)}
+            apply_cookie_options(opts)
+            self.assertNotIn("cookiesfrombrowser", opts)
+
+
+class _FakeYDL:
+    """Raises the reported error iff cookiesfrombrowser is set, else succeeds."""
+
+    instances = 0
+
+    def __init__(self, opts):
+        type(self).instances += 1
+        self.opts = opts
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def extract_info(self, url, download=False):
+        if "cookiesfrombrowser" in self.opts:
+            raise Exception(CHROME_COOKIES_ERROR)
+        return {"id": "abc", "title": "Lecture", "formats": []}
+
+
+class TestExtractInfoFallback(unittest.TestCase):
+    def test_retries_without_browser_cookies(self):
+        _FakeYDL.instances = 0
+        opts = {"cookiesfrombrowser": ("chrome",)}
+        with mock.patch.object(downloader.yt_dlp, "YoutubeDL", _FakeYDL):
+            info = extract_info_with_cookie_fallback("https://example.com/v", opts)
+        self.assertEqual(info["title"], "Lecture")
+        self.assertEqual(_FakeYDL.instances, 2)  # failed once, retried once
+        self.assertNotIn("cookiesfrombrowser", opts)
+
+
+if __name__ == "__main__":
+    unittest.main()

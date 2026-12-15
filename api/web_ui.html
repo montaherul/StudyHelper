@@ -2933,7 +2933,7 @@
         const payload = {
           url: url,
           cookies: activeCookiesText || null,
-          browser_name: selectedBrowserProfile || null
+          browser_name: getBrowserNameForRequest()
         };
 
         const response = await fetch('/api/video/analyze', {
@@ -3088,6 +3088,15 @@
 
     // ================= COOKIES MANAGEMENT & AUTO-COOKIES ENGINE =================
     let selectedBrowserProfile = 'chrome';
+    // Only the 'browser' method may send browser_name to the server. The
+    // default ('auto') must send null: on Vercel/serverless there is no
+    // Chrome profile, and yt-dlp aborts with "could not find chrome
+    // cookies database in /home/.../.config/google-chrome".
+    let activeCookieMethod = 'auto';
+
+    function getBrowserNameForRequest() {
+      return activeCookieMethod === 'browser' ? (selectedBrowserProfile || null) : null;
+    }
 
     function toggleCookiesSection(checked) {
       const container = document.getElementById('cookies-container');
@@ -3096,6 +3105,7 @@
     }
 
     function toggleCookieMethod(method) {
+      activeCookieMethod = method;
       const aRow = document.getElementById('cookie-auto-row');
       const bRow = document.getElementById('cookie-browser-row');
       const fRow = document.getElementById('cookie-file-row');
@@ -3309,6 +3319,8 @@
 
     function initCookiesEngine() {
       try {
+        const checkedMethod = document.querySelector('input[name="cookie-method"]:checked');
+        if (checkedMethod) activeCookieMethod = checkedMethod.value;
         const savedCookies = localStorage.getItem('localstudy_active_cookies');
         if (savedCookies && savedCookies.trim().length > 10) {
           activeCookiesText = savedCookies.trim();
@@ -3478,7 +3490,7 @@
           start_time: startTime,
           end_time: endTime,
           cookies: activeCookiesText || null,
-          browser_name: selectedBrowserProfile || null
+          browser_name: getBrowserNameForRequest()
         };
 
         const response = await fetch('/api/video/download', {
@@ -3783,7 +3795,7 @@
         const probeRes = await fetch('/api/video/analyze', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: rawUrl, cookies: activeCookiesText || null, browser_name: selectedBrowserProfile || null })
+          body: JSON.stringify({ url: rawUrl, cookies: activeCookiesText || null, browser_name: getBrowserNameForRequest() })
         });
         if (probeRes.ok) {
           const info = await probeRes.json();
@@ -3844,7 +3856,7 @@
             count: 6,
             project_id: currentProject ? currentProject.id : null,
             cookies: activeCookiesText || null,
-            browser_name: selectedBrowserProfile || null
+            browser_name: getBrowserNameForRequest()
           })
         });
         if (!res.ok) {
@@ -4119,7 +4131,7 @@
             smart_slide_detection: document.getElementById('chk-ss-smart-slide')?.checked || false,
             project_id: currentProject ? currentProject.id : null,
             cookies: activeCookiesText || null,
-            browser_name: selectedBrowserProfile || null
+            browser_name: getBrowserNameForRequest()
           };
 
           const res = await fetch('/api/video/extract-slides', {
@@ -4400,7 +4412,7 @@
             custom_timestamps: customTs,
             project_id: currentProject ? currentProject.id : null,
             cookies: activeCookiesText || null,
-            browser_name: selectedBrowserProfile || null
+            browser_name: getBrowserNameForRequest()
           })
         });
         if (!res.ok) {
@@ -4451,7 +4463,7 @@
             count: 6,
             project_id: currentProject ? currentProject.id : null,
             cookies: activeCookiesText || null,
-            browser_name: selectedBrowserProfile || null
+            browser_name: getBrowserNameForRequest()
           })
         });
         if (!res.ok) throw new Error('Extraction failed');
@@ -4614,7 +4626,7 @@
           interval_seconds: intervalSecsForPdf,
           custom_timestamps: customTsForPdf,
           cookies: activeCookiesText || null,
-          browser_name: selectedBrowserProfile || null
+          browser_name: getBrowserNameForRequest()
         };
 
         const res = await fetch('/api/pdf/generate', {
