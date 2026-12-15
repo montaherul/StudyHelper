@@ -215,5 +215,35 @@ class TestYouTubeClientRotation(unittest.TestCase):
         self.assertEqual(info["title"], "Lecture")
 
 
+class TestResolvedFormatsValidation(unittest.TestCase):
+    """Browser-resolved formats must not become an SSRF vector."""
+
+    def test_only_https_googlevideo_allowed(self):
+        from api.index import _validated_resolved_formats
+
+        ok = _validated_resolved_formats([
+            {"url": "https://rr2---sn-x.googlevideo.com/videoplayback?a=1", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720},
+        ])
+        self.assertIsNotNone(ok)
+        self.assertEqual(len(ok), 1)
+
+        for bad_url in (
+            "http://rr2---sn-x.googlevideo.com/videoplayback",      # not https
+            "https://evil.example.com/steal",                        # wrong host
+            "https://googlevideo.com.evil.example.com/x",            # suffix trick
+            "https://169.254.169.254/latest/meta-data/",             # cloud metadata
+            "file:///etc/passwd",
+        ):
+            self.assertIsNone(_validated_resolved_formats([{"url": bad_url}]), bad_url)
+
+    def test_empty_and_garbage_rejected(self):
+        from api.index import _validated_resolved_formats
+
+        self.assertIsNone(_validated_resolved_formats(None))
+        self.assertIsNone(_validated_resolved_formats([]))
+        self.assertIsNone(_validated_resolved_formats("https://rr.googlevideo.com/x"))
+        self.assertIsNone(_validated_resolved_formats([{"no_url": 1}, "junk"]))
+
+
 if __name__ == "__main__":
     unittest.main()

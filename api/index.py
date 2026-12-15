@@ -34,6 +34,7 @@ from video.downloader import (
     VideoDownloader, detect_platform, DEFAULT_USER_AGENT, find_default_cookies_file,
     apply_cookie_options, extract_info_with_cookie_fallback, extract_info_with_strategies,
     _http_get_json, _invidious_api_hosts, _piped_api_hosts, _fetch_oembed_info, youtube_video_id,
+    download_from_instance_info,
 )
 from video.ffmpeg_finder import get_ffmpeg_path
 import yt_dlp
@@ -110,6 +111,12 @@ class DownloadRequest(BaseModel):
     end_time: Optional[str] = None
     cookies: Optional[str] = None
     browser_name: Optional[str] = None
+    # Browser-resolved googlevideo formats (web UI resolves via a public
+    # Invidious instance from the user's own connection when this server's
+    # IP is bot-gated by YouTube). Only https://*.googlevideo.com URLs are
+    # accepted -- see _validated_resolved_formats.
+    resolved_formats: Optional[List[Dict[str, Any]]] = None
+    resolved_title: Optional[str] = None
 
 
 class CookiesVerifyRequest(BaseModel):
@@ -121,6 +128,8 @@ class DirectStreamRequest(BaseModel):
     quality: Optional[str] = "best"
     cookies: Optional[str] = None
     browser_name: Optional[str] = None
+    resolved_formats: Optional[List[Dict[str, Any]]] = None
+    resolved_title: Optional[str] = None
 
 
 class SlideItem(BaseModel):
@@ -300,6 +309,29 @@ def extract_stream_urls(info: Dict[str, Any]) -> Dict[str, Any]:
         "best_video_url": best_video.get("url") if best_video else prog_url,
         "formats_available": stream_formats[:16]
     }
+
+
+def _validated_resolved_formats(formats: Any) -> Optional[List[Dict[str, Any]]]:
+    """
+    Validate browser-resolved formats before the server fetches them
+    (SSRF guard): https only, googlevideo.com hosts only, capped count.
+    """
+    if not formats or not isinstance(formats, list):
+        return None
+    from urllib.parse import urlparse
+
+    allowed_keys = ("format_id", "url", "ext", "vcodec", "acodec", "height", "width", "fps", "abr", "filesize", "format_note", "protocol")
+    out: List[Dict[str, Any]] = []
+    for f in formats[:64]:
+        if not isinstance(f, dict):
+            continue
+        u = f.get("url") or ""
+        parsed = urlparse(u)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or not host.endswith("googlevideo.com"):
+            continue
+        out.append({k: f.get(k) for k in allowed_keys if f.get(k) is not None})
+    return out or None
 
 
 def generate_sample_slides() -> List[Dict[str, Any]]:
@@ -1009,7 +1041,28 @@ async def debug_instances(video_id: str = "aqz-KE-bpKQ"):
 
     with ThreadPoolExecutor(max_workers=10) as ex:
         results = list(ex.map(lambda j: probe(j[0], j[1]), jobs))
-    return {"video_id": vid, "results": results}
+
+    # Can this host fetch googlevideo *media* (not the player API) at all?
+    # Resolves a video YouTube does not gate from here, then range-fetches
+    # one media URL -- tells us if browser-resolved URLs can be downloaded
+    # server-side when this IP is bot-gated for extraction.
+    gv = {}
+    try:
+        probe_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        info, resolved = extract_info_with_strategies(probe_url, {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 20})
+        gv["source"] = resolved.get("_source", "yt-dlp")
+        media_url = next((f.get("url") for f in (info.get("formats") or []) if (f.get("url") or "").startswith("https://") and "googlevideo" in f["url"]), None)
+        if media_url:
+            import urllib.request as _u
+            req = _u.Request(media_url, headers={"User-Agent": DEFAULT_USER_AGENT, "Range": "bytes=0-1023"})
+            with _u.urlopen(req, timeout=20) as resp:
+                gv["fetch_status"] = resp.status
+                gv["content_range"] = resp.headers.get("Content-Range")
+        else:
+            gv["fetch_status"] = "no-googlevideo-format"
+    except Exception as e:
+        gv["error"] = str(e)[:200]
+    return {"video_id": vid, "results": results, "googlevideo_fetch": gv}
 
 
 @app.post("/api/video/direct-stream")
@@ -1050,7 +1103,12 @@ async def get_direct_stream(req: DirectStreamRequest):
             cookies_tmp_path = cookies_tmp
         apply_cookie_options(ydl_opts, cookies_path=cookies_tmp_path, cookies_browser=req.browser_name)
 
-        info, resolved_opts = extract_info_with_strategies(url, ydl_opts)
+        resolved_formats = _validated_resolved_formats(req.resolved_formats)
+        if resolved_formats and youtube_video_id(url):
+            info = {"title": req.resolved_title or "video", "id": youtube_video_id(url), "formats": resolved_formats}
+            resolved_opts = {"_source": "browser-instance"}
+        else:
+            info, resolved_opts = extract_info_with_strategies(url, ydl_opts)
 
         stream_details = extract_stream_urls(info)
         stream_url = stream_details.get("direct_stream_url") or stream_details.get("best_video_url") or info.get("url")
@@ -1098,17 +1156,31 @@ async def download_media_stream(req: DownloadRequest):
             cookies_tmp.write_text(req.cookies.strip(), encoding="utf-8")
             cookies_tmp_path = cookies_tmp
 
-        downloaded_file = VideoDownloader.download_media(
-            url=url,
-            output_dir=tmp_out_dir,
-            mode=req.mode,
-            format_preset=req.format_preset,
-            container=req.container,
-            start_time=req.start_time,
-            end_time=req.end_time,
-            cookies_path=cookies_tmp_path,
-            cookies_browser=req.browser_name
-        )
+        resolved_formats = _validated_resolved_formats(req.resolved_formats)
+        if resolved_formats and youtube_video_id(url):
+            # Browser resolved streams via a public instance from the user's
+            # own connection (this server's IP is bot-gated by YouTube).
+            downloaded_file = download_from_instance_info(
+                {"title": req.resolved_title or "video", "formats": resolved_formats, "id": youtube_video_id(url)},
+                tmp_out_dir,
+                mode=req.mode,
+                format_preset=req.format_preset,
+                container=req.container,
+                start_time=req.start_time,
+                end_time=req.end_time,
+            )
+        else:
+            downloaded_file = VideoDownloader.download_media(
+                url=url,
+                output_dir=tmp_out_dir,
+                mode=req.mode,
+                format_preset=req.format_preset,
+                container=req.container,
+                start_time=req.start_time,
+                end_time=req.end_time,
+                cookies_path=cookies_tmp_path,
+                cookies_browser=req.browser_name
+            )
 
         if not downloaded_file or not downloaded_file.exists():
             raise HTTPException(status_code=500, detail="Media file was not created by download engine.")

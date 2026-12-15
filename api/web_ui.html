@@ -2909,6 +2909,110 @@
       }
     }
 
+    // Browser-side YouTube resolution: when the web server's IP is bot-gated
+    // by YouTube (datacenter IPs), resolve stream URLs here in the user's
+    // browser via a public Invidious instance (CORS-open), then hand the
+    // googlevideo URLs to the server for download/merge. No login needed.
+    function formatDurationHms(sec) {
+      sec = Math.max(0, Math.floor(sec || 0));
+      const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+      const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
+      const s = String(sec % 60).padStart(2, '0');
+      return `${h}:${m}:${s}`;
+    }
+
+    function mapInvidiousData(d) {
+      const rawFormats = [];
+      const tableFormats = [];
+      const seen = new Set();
+      const addFormat = (f, progressive) => {
+        const url = f.url || '';
+        const typeStr = f.type || '';
+        if (!url || !url.includes('googlevideo.com')) return;
+        const itag = String(f.itag || '');
+        const heightMatch = String(f.resolution || f.qualityLabel || '').match(/^(\d+)/);
+        const height = heightMatch ? parseInt(heightMatch[1], 10) : 0;
+        const key = `${itag}|${height}|${(typeStr || '').split(';')[0]}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const isAudio = typeStr.startsWith('audio/');
+        const codecMatch = typeStr.match(/codecs="([^"]+)"/);
+        const codec = codecMatch ? codecMatch[1].split(',')[0] : (f.encoding || '');
+        const ext = (f.container || (typeStr.split('/')[1] || 'mp4').split(';')[0] || 'mp4').trim();
+        const bitrate = parseFloat(f.bitrate || 0) || 0;
+        rawFormats.push({
+          format_id: itag, url: url, ext: ext,
+          vcodec: isAudio ? 'none' : (codec || 'avc1'),
+          acodec: isAudio ? codec : (progressive ? 'mp4a' : 'none'),
+          height: height || null, fps: f.fps || null,
+          abr: isAudio && bitrate ? Math.round(bitrate / 100) / 10 : null,
+          filesize: f.size && String(f.size).match(/^\d+$/) ? parseInt(f.size, 10) : null,
+          format_note: f.qualityLabel || f.resolution || ext, protocol: 'https'
+        });
+        tableFormats.push({
+          format_id: itag, height: height, ext: ext,
+          resolution: isAudio ? `Audio (${Math.round(bitrate / 1000)} kbps)` : (f.qualityLabel || f.resolution || `${height}p`),
+          vcodec: isAudio ? 'none' : (codec || 'avc1').split('.')[0],
+          acodec: isAudio ? codec : (progressive ? 'mp4a' : 'none'),
+          type: isAudio ? 'audio' : (progressive ? 'video_audio' : 'video'),
+          url: url, note: '', filesize_mb: f.size && String(f.size).match(/^\d+$/) ? Math.round(parseInt(f.size, 10) / 1048576 * 10) / 10 : null
+        });
+      };
+      (d.formatStreams || []).forEach(f => addFormat(f, true));
+      (d.adaptiveFormats || []).forEach(f => addFormat(f, false));
+      if (!rawFormats.length) return null;
+
+      const videos = rawFormats.filter(f => f.vcodec !== 'none');
+      const audios = rawFormats.filter(f => f.vcodec === 'none');
+      const progressive = videos.filter(f => f.acodec !== 'none');
+      videos.sort((a, b) => ((a.ext === 'mp4' ? 0 : 1) - (b.ext === 'mp4' ? 0 : 1)) || ((b.height || 0) - (a.height || 0)));
+      audios.sort((a, b) => ((a.ext === 'm4a' ? 0 : 1) - (b.ext === 'm4a' ? 0 : 1)) || ((b.abr || 0) - (a.abr || 0)));
+      const bestVideo = progressive[0] || videos[0];
+      const bestAudio = audios[0];
+
+      const thumbs = d.videoThumbnails || [];
+      let thumbnail = '';
+      if (thumbs.length) {
+        const best = thumbs.slice().sort((a, b) => ((b.width || 0) * (b.height || 0)) - ((a.width || 0) * (a.height || 0)))[0];
+        thumbnail = best.url || '';
+      }
+
+      return {
+        title: d.title || 'Untitled Media',
+        uploader: d.author || 'Unknown Creator',
+        duration: parseFloat(d.lengthSeconds || 0),
+        duration_hms: formatDurationHms(parseFloat(d.lengthSeconds || 0)),
+        thumbnail: thumbnail,
+        view_count: d.viewCount || 0,
+        formats: tableFormats,
+        direct_stream_url: bestVideo ? bestVideo.url : null,
+        best_video_url: bestVideo ? bestVideo.url : null,
+        direct_audio_url: bestAudio ? bestAudio.url : (bestVideo ? bestVideo.url : null),
+        available_resolutions: [...new Set(videos.map(f => f.height).filter(Boolean))].sort((a, b) => b - a),
+        stream_source: 'browser-instance',
+        _instance_formats: rawFormats
+      };
+    }
+
+    async function resolveYouTubeViaBrowser(url) {
+      const m = String(url || '').match(/(?:youtube\.com\/(?:watch\?.*v=|shorts\/|embed\/|live\/|v\/)|youtu\.be\/)([0-9A-Za-z_-]{11})/);
+      if (!m) return null;
+      const vid = m[1];
+      const hosts = ['yt.chocolatemoo53.com', 'inv.nadeko.net', 'invidious.nerdvpn.de', 'invidious.tiekoetter.com'];
+      for (const host of hosts) {
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 12000);
+          const resp = await fetch(`https://${host}/api/v1/videos/${vid}`, { signal: ctrl.signal });
+          clearTimeout(timer);
+          if (!resp.ok) continue;
+          const mapped = mapInvidiousData(await resp.json());
+          if (mapped) return mapped;
+        } catch (e) { /* try next instance */ }
+      }
+      return null;
+    }
+
     // Inspect Stream & Metadata Probing
     async function handleInspectStream() {
       const urlInput = document.getElementById('dl-url');
@@ -2948,6 +3052,18 @@
         }
 
         const data = await response.json();
+
+        // Server is bot-gated for this YouTube video (metadata-only result):
+        // resolve streams from this browser instead -- no login required.
+        if ((!data.direct_stream_url && !data.best_video_url) || data.stream_source === 'oembed') {
+          if (probeStatus) probeStatus.innerText = '⏳ Server IP is bot-gated by YouTube -- resolving streams in your browser (no login)...';
+          const inst = await resolveYouTubeViaBrowser(url);
+          if (inst) {
+            Object.assign(data, inst);
+            if (probeStatus) probeStatus.innerText = '✅ Streams resolved in browser via public instance.';
+          }
+        }
+
         analyzedMedia = data;
 
         // 1. Populate Preview Card (Matches Desktop Preview Card 1:1)
@@ -3404,7 +3520,10 @@
       const directStreamUrl = (analyzedMedia && (analyzedMedia.direct_stream_url || analyzedMedia.best_video_url));
       const directAudioUrl = (analyzedMedia && analyzedMedia.direct_audio_url);
 
-      if (currentDownloadMode === 'video' && directStreamUrl) {
+      // Browser-resolved adaptive streams are video-only: let the server
+      // download + merge audio via /api/video/download instead of the
+      // direct single-file shortcut below.
+      if (currentDownloadMode === 'video' && directStreamUrl && !(analyzedMedia && analyzedMedia._instance_formats)) {
         clearInterval(progressTimer);
         const filename = `${sanitizeFilename(analyzedMedia.title)}.${container}`;
         progressFill.style.width = '100%';
@@ -3482,6 +3601,7 @@
       }
 
       try {
+        const useResolved = analyzedMedia && analyzedMedia._instance_formats && analyzedMedia.url === url;
         const payload = {
           url: url,
           mode: currentDownloadMode,
@@ -3490,7 +3610,9 @@
           start_time: startTime,
           end_time: endTime,
           cookies: activeCookiesText || null,
-          browser_name: getBrowserNameForRequest()
+          browser_name: getBrowserNameForRequest(),
+          resolved_formats: useResolved ? analyzedMedia._instance_formats : null,
+          resolved_title: useResolved ? analyzedMedia.title : null
         };
 
         const response = await fetch('/api/video/download', {
