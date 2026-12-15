@@ -1279,9 +1279,11 @@ class VideoDownloader:
                 )
             if resolved_opts.get("_source") == "oembed":
                 raise RuntimeError(
-                    "Could not resolve a downloadable stream for this YouTube video "
-                    "from this server (YouTube bot check) and no anonymous instance "
-                    "was reachable. Please retry later."
+                    "YouTube is blocking this server's IP (bot check) and no anonymous "
+                    "resolver instance was reachable, so the stream cannot be downloaded "
+                    "from the web deployment. Paste your cookies.txt (optional, in the "
+                    "Cookies section) or use the desktop app, which works directly "
+                    "from your own connection with no login."
                 )
             for key in ("extractor_args", "remote_components", "js_runtimes", "cookiefile", "cookiesfrombrowser"):
                 if key in resolved_opts:

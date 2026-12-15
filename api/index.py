@@ -1009,51 +1009,7 @@ async def debug_instances(video_id: str = "aqz-KE-bpKQ"):
 
     with ThreadPoolExecutor(max_workers=10) as ex:
         results = list(ex.map(lambda j: probe(j[0], j[1]), jobs))
-
-    # Untried player clients x Chrome TLS impersonation, from this egress IP.
-    def ydl_probe(spec):
-        label, clients, impersonate = spec
-        opts = {
-            "quiet": True, "no_warnings": True, "skip_download": True,
-            "socket_timeout": 15, "noplaylist": True,
-            "extractor_args": {"youtube": {"player_client": clients}},
-        }
-        if impersonate:
-            opts["impersonate"] = impersonate
-        url = f"https://www.youtube.com/watch?v={vid}"
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False) or {}
-            fmts = info.get("formats") or []
-            real = [f for f in fmts if f.get("vcodec") not in (None, "none") and f.get("ext") != "mhtml" and f.get("url")]
-            return {"source": label, "ok": bool(real), "streams": len(real), "title": (info.get("title") or "")[:50]}
-        except Exception as e:
-            return {"source": label, "ok": False, "error": str(e)[:160]}
-
-    specs = []
-    for clients in (["tv_downgraded"], ["web_embedded"], ["android_vr"], ["mweb"], ["visionos"]):
-        specs.append((f"yt-dlp:{','.join(clients)}", clients, None))
-        specs.append((f"yt-dlp:{','.join(clients)}+impersonate-chrome", clients, "chrome"))
-    with ThreadPoolExecutor(max_workers=10) as ex:
-        results += list(ex.map(ydl_probe, specs))
-
-    # Why is impersonation unavailable here? And can an impersonated
-    # fetch get past the Invidious anti-bot from this egress IP?
-    diag = {}
-    try:
-        import curl_cffi
-        from curl_cffi import requests as _creq
-        diag["curl_cffi_version"] = getattr(curl_cffi, "__version__", "?")
-        try:
-            r = _creq.get(f"https://yt.chocolatemoo53.com/api/v1/videos/{vid}", impersonate="chrome", timeout=15)
-            diag["invidious_impersonated_status"] = r.status_code
-            if r.status_code == 200:
-                diag["invidious_impersonated_streams"] = len(r.json().get("adaptiveFormats") or [])
-        except Exception as e:
-            diag["invidious_impersonated_error"] = str(e)[:200]
-    except Exception as e:
-        diag["curl_cffi_import_error"] = f"{type(e).__name__}: {e}"[:300]
-    return {"video_id": vid, "results": results, "diag": diag}
+    return {"video_id": vid, "results": results}
 
 
 @app.post("/api/video/direct-stream")
