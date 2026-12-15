@@ -3677,8 +3677,41 @@
         showToast(`🎉 Download Finished: ${filename}`, 'success');
       } catch (err) {
         clearInterval(progressTimer);
-        progressMsg.innerText = `❌ Download failed: ${err.message}`;
-        showToast('❌ ' + err.message, 'error');
+        // Server could not fetch the browser-resolved streams (e.g. this
+        // deployment's IP is rejected by the media CDN): fall back to
+        // downloading straight from this browser, which is allowed.
+        const inst = (analyzedMedia && analyzedMedia._instance_formats && analyzedMedia.url === url) ? analyzedMedia : null;
+        let fellBack = false;
+        if (inst && currentDownloadMode !== 'clip') {
+          const isAudioMode = currentDownloadMode === 'audio';
+          const primaryUrl = isAudioMode ? inst.direct_audio_url : inst.direct_stream_url;
+          if (primaryUrl) {
+            const primaryFmt = inst._instance_formats.find(f => f.url === primaryUrl);
+            const clickDownload = (href, fname) => {
+              const a = document.createElement('a');
+              a.href = href; a.download = fname; a.target = '_blank';
+              document.body.appendChild(a); a.click(); document.body.removeChild(a);
+            };
+            const primaryName = `${sanitizeFilename(inst.title)}.${(primaryFmt && primaryFmt.ext) || container}`;
+            clickDownload(primaryUrl, primaryName);
+            // Adaptive video+separate audio: also save the audio track so
+            // nothing is lost (the two files can be merged locally).
+            if (!isAudioMode && primaryFmt && primaryFmt.acodec === 'none' && inst.direct_audio_url && inst.direct_audio_url !== primaryUrl) {
+              const audioFmt = inst._instance_formats.find(f => f.url === inst.direct_audio_url);
+              clickDownload(inst.direct_audio_url, `${sanitizeFilename(inst.title)}_audio.${(audioFmt && audioFmt.ext) || 'm4a'}`);
+            }
+            lastDownloadedBlobUrl = primaryUrl;
+            lastDownloadedFilename = primaryName;
+            progressFill.style.width = '100%';
+            progressMsg.innerText = `✅ Downloading directly in your browser: ${primaryName}`;
+            showToast(`🎉 Downloading in your browser: ${primaryName}`, 'success');
+            fellBack = true;
+          }
+        }
+        if (!fellBack) {
+          progressMsg.innerText = `❌ Download failed: ${err.message}`;
+          showToast('❌ ' + err.message, 'error');
+        }
       } finally {
         btnDl.disabled = false;
         btnCancel.style.display = 'none';
