@@ -808,12 +808,10 @@ async def analyze_video(req: AnalyzeRequest):
             cookies_tmp_path = cookies_tmp
         apply_cookie_options(ydl_opts, cookies_path=cookies_tmp_path, cookies_browser=req.browser_name)
 
-        ydl_opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["android", "ios", "web", "mweb"],
-                "player_skip": ["configs", "webpage"],
-            }
-        }
+        # No hard-coded youtube player_client: extract_info_with_cookie_fallback
+        # rotates clients (yt-dlp defaults/visionos/android_sdkless first,
+        # which return real formats without login; android/ios are SABR-only
+        # in 2026 and web/mweb hit the datacenter bot check).
         ydl_opts["http_headers"] = {
             "User-Agent": DEFAULT_USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -991,12 +989,7 @@ async def get_direct_stream(req: DirectStreamRequest):
             "nocheckcertificate": True,
             "socket_timeout": 25,
             "geo_bypass": True,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["android", "ios", "web", "mweb"],
-                    "player_skip": ["configs", "webpage"],
-                }
-            },
+            # player clients rotate inside extract_info_with_cookie_fallback
             "http_headers": {
                 "User-Agent": DEFAULT_USER_AGENT,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",

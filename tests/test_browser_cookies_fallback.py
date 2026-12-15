@@ -18,6 +18,7 @@ from video.downloader import (
     apply_cookie_options,
     browser_cookies_available,
     extract_info_with_cookie_fallback,
+    extract_info_with_strategies,
     is_missing_browser_cookies_error,
 )
 
@@ -95,6 +96,53 @@ class TestExtractInfoFallback(unittest.TestCase):
         self.assertEqual(info["title"], "Lecture")
         self.assertEqual(_FakeYDL.instances, 2)  # failed once, retried once
         self.assertNotIn("cookiesfrombrowser", opts)
+
+
+class _RotatingFakeYDL:
+    """Bot-checks every client except visionos/android_sdkless (2026 reality
+    for datacenter IPs: default web clients get LOGIN_REQUIRED, android/ios
+    are SABR-only, JS-less visionos/sdkless return real formats)."""
+
+    attempts = []
+
+    def __init__(self, opts):
+        type(self).attempts.append(opts.get("extractor_args", {}).get("youtube", {}).get("player_client"))
+        self.opts = opts
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def extract_info(self, url, download=False):
+        clients = self.opts.get("extractor_args", {}).get("youtube", {}).get("player_client") or []
+        if clients == ["visionos", "android_sdkless"]:
+            return {"id": "x", "title": "Lecture", "formats": [
+                {"url": "https://example.com/v.mp4", "vcodec": "avc1", "acodec": "mp4a", "ext": "mp4", "height": 720},
+            ]}
+        raise Exception("Sign in to confirm you're not a bot. Use --cookies-from-browser")
+
+
+class TestYouTubeClientRotation(unittest.TestCase):
+    def test_rotation_finds_jsless_client_without_login(self):
+        _RotatingFakeYDL.attempts = []
+        with mock.patch.object(downloader.yt_dlp, "YoutubeDL", _RotatingFakeYDL):
+            info, resolved = extract_info_with_strategies(
+                "https://www.youtube.com/watch?v=aqz-KE-bpKQ", {}
+            )
+        self.assertEqual(info["title"], "Lecture")
+        self.assertGreaterEqual(len(_RotatingFakeYDL.attempts), 2)
+        self.assertEqual(
+            resolved["extractor_args"]["youtube"]["player_client"],
+            ["visionos", "android_sdkless"],
+        )
+
+    def test_non_youtube_url_not_rotated(self):
+        _RotatingFakeYDL.attempts = []
+        with mock.patch.object(downloader.yt_dlp, "YoutubeDL", _FakeYDL):
+            info = extract_info_with_cookie_fallback("https://example.com/video", {})
+        self.assertEqual(info["title"], "Lecture")
 
 
 if __name__ == "__main__":

@@ -220,26 +220,140 @@ def apply_cookie_options(
         ydl_opts["cookiefile"] = str(Path(default_cookies).resolve())
 
 
+# YouTube player-client strategies, tried in order until one returns
+# downloadable formats. Hard-coding ["android", "ios", "web", "mweb"]
+# (the old behaviour) broke in 2026: android/ios are now SABR-only
+# (storyboards, no media URLs) and web/mweb hit the datacenter-IP
+# "Sign in to confirm you're not a bot" check, so most public videos
+# failed with "Authentication required" despite needing no login.
+# yt-dlp's defaults include the JS-less `visionos` client, and
+# `android_sdkless` also returns real https/HLS formats -- both work
+# without cookies, a JS runtime, or a PO-token provider.
+YOUTUBE_CLIENT_STRATEGIES: List[Optional[Dict[str, Any]]] = [
+    None,  # yt-dlp defaults (unauthed: visionos,web / authed: web_embedded,...)
+    {"player_client": ["visionos", "android_sdkless"]},
+    {"player_client": ["android_sdkless"]},
+    {"player_client": ["android", "ios"], "player_skip": ["configs", "webpage"]},
+]
+
+_YOUTUBE_RETRYABLE_ERRORS = (
+    "sign in to confirm", "login_required", "requested format is not available",
+    "po token", "sabr", "the page needs to be reloaded", "use --cookies",
+    "no video formats", "http error 429", "http error 403",
+)
+
+
+def _is_youtube_url(url: str) -> bool:
+    u = (url or "").lower()
+    return "youtube.com" in u or "youtu.be" in u
+
+
+def _has_downloadable_formats(info: Dict[str, Any]) -> bool:
+    for f in info.get("formats") or []:
+        if f.get("url") and f.get("vcodec") not in (None, "none") and f.get("ext") != "mhtml":
+            return True
+    return False
+
+
+def _is_retryable_youtube_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(s in msg for s in _YOUTUBE_RETRYABLE_ERRORS)
+
+
+def _detect_js_runtime_opts() -> Dict[str, Any]:
+    """Enable yt-dlp's EJS challenge solver when a JS runtime is on PATH.
+
+    Visionos/android_sdkless are JS-less, so serverless hosts without a
+    runtime still work; desktops with deno/node get full format sets.
+    """
+    runtimes = {name: {} for name in ("deno", "node", "quickjs", "bun") if shutil.which(name)}
+    if not runtimes:
+        return {}
+    return {"remote_components": ["ejs:github"], "js_runtimes": runtimes}
+
+
+def _strip_browser_cookies(opts: Dict[str, Any], also_mirror_into: Optional[Dict[str, Any]] = None) -> None:
+    for target in (opts, also_mirror_into):
+        if target is None:
+            continue
+        target.pop("cookiesfrombrowser", None)
+        default_cookies = find_default_cookies_file()
+        if default_cookies and Path(default_cookies).exists():
+            target["cookiefile"] = str(Path(default_cookies).resolve())
+
+
+def extract_info_with_strategies(url: str, ydl_opts: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    extract_info() with cookie-DB fallback and, for YouTube, player-client
+    rotation (see YOUTUBE_CLIENT_STRATEGIES). Returns (info, opts_used) so
+    downloaders can reuse the client set that actually worked. A result
+    with metadata but no downloadable formats is kept as a last resort
+    instead of failing outright.
+    """
+    is_yt = _is_youtube_url(url)
+    strategies: List[Any] = [(s, True) for s in YOUTUBE_CLIENT_STRATEGIES] if is_yt else [(None, False)]
+    last_exc: Optional[Exception] = None
+    fallback_info: Optional[Dict[str, Any]] = None
+    fallback_opts: Optional[Dict[str, Any]] = None
+
+    for strategy, use_strategy in strategies:
+        opts = dict(ydl_opts)
+        if use_strategy:
+            ea = dict(opts.get("extractor_args") or {})
+            if strategy is None:
+                ea.pop("youtube", None)
+            else:
+                ea["youtube"] = dict(strategy)
+            if ea:
+                opts["extractor_args"] = ea
+            else:
+                opts.pop("extractor_args", None)
+            opts.update(_detect_js_runtime_opts())
+
+        try:
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=False) or {}
+            except Exception as e:
+                if "cookiesfrombrowser" in opts and is_missing_browser_cookies_error(e):
+                    logger.warning(f"Browser cookies unavailable ({e}); retrying without them: {url}")
+                    _strip_browser_cookies(opts, also_mirror_into=ydl_opts)
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(url, download=False) or {}
+                else:
+                    raise
+        except Exception as e:
+            last_exc = e
+            if not is_yt or not _is_retryable_youtube_error(e):
+                raise
+            logger.warning(f"YouTube client strategy {strategy!r} failed for {url}: {e}; trying next strategy")
+            continue
+
+        if is_yt and not _has_downloadable_formats(info):
+            if fallback_info is None:
+                fallback_info, fallback_opts = info, opts
+            logger.warning(f"YouTube client strategy {strategy!r} returned no downloadable formats for {url}; trying next strategy")
+            continue
+        return info, opts
+
+    if fallback_info is not None:
+        return fallback_info, fallback_opts or dict(ydl_opts)
+    if last_exc is not None:
+        raise last_exc
+    return {}, dict(ydl_opts)
+
+
 def extract_info_with_cookie_fallback(url: str, ydl_opts: Dict[str, Any]) -> Dict[str, Any]:
     """
     extract_info() that retries once without `cookiesfrombrowser` (falling
     back to the bundled default cookiefile) if yt-dlp aborts because the
     browser cookie DB is missing -- belt-and-braces for paths our
-    pre-check could not predict.
+    pre-check could not predict. For YouTube URLs it also rotates player
+    clients (see extract_info_with_strategies) so public videos work
+    without any login cookies.
     """
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            return ydl.extract_info(url, download=False) or {}
-    except Exception as e:
-        if "cookiesfrombrowser" in ydl_opts and is_missing_browser_cookies_error(e):
-            logger.warning(f"Browser cookies unavailable ({e}); retrying without them: {url}")
-            ydl_opts.pop("cookiesfrombrowser", None)
-            default_cookies = find_default_cookies_file()
-            if default_cookies and Path(default_cookies).exists():
-                ydl_opts["cookiefile"] = str(Path(default_cookies).resolve())
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                return ydl.extract_info(url, download=False) or {}
-        raise
+    info, _ = extract_info_with_strategies(url, ydl_opts)
+    return info
 
 
 def detect_platform(url: str) -> Dict[str, Any]:
@@ -439,12 +553,8 @@ class VideoDownloader:
             "nocheckcertificate": True,
             "socket_timeout": 30,
             "geo_bypass": True,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["android", "ios", "web", "mweb"],
-                    "player_skip": ["configs", "webpage"],
-                }
-            },
+            # No hard-coded youtube player_client: extraction rotates
+            # clients (defaults/visionos/android_sdkless before android/ios).
             "http_headers": {
                 "User-Agent": DEFAULT_USER_AGENT,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -614,12 +724,8 @@ class VideoDownloader:
             "nocheckcertificate": True,
             "socket_timeout": 30,
             "geo_bypass": True,
-            "extractor_args": {
-                "youtube": {
-                    "player_client": ["android", "ios", "web", "mweb"],
-                    "player_skip": ["configs", "webpage"],
-                }
-            },
+            # No hard-coded youtube player_client: extraction rotates
+            # clients (defaults/visionos/android_sdkless before android/ios).
             "http_headers": {
                 "User-Agent": DEFAULT_USER_AGENT,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -728,6 +834,23 @@ class VideoDownloader:
 
         platform_info = detect_platform(url)
         logger.info(f"Starting download: Platform={platform_info['name']} URL={url} Mode={mode} Preset={format_preset}")
+
+        if _is_youtube_url(url):
+            # Resolve a working player-client strategy up-front (download()
+            # only returns an exit code, too late to rotate clients).
+            probe_opts = {
+                k: v for k, v in ydl_opts.items()
+                if k not in ("outtmpl", "progress_hooks", "postprocessors",
+                             "download_ranges", "force_keyframes_at_cuts",
+                             "format", "merge_output_format", "format_sort")
+            }
+            probe_opts.update({"quiet": True, "skip_download": True})
+            _, resolved_opts = extract_info_with_strategies(url, probe_opts)
+            for key in ("extractor_args", "remote_components", "js_runtimes", "cookiefile", "cookiesfrombrowser"):
+                if key in resolved_opts:
+                    ydl_opts[key] = resolved_opts[key]
+                else:
+                    ydl_opts.pop(key, None)
 
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
