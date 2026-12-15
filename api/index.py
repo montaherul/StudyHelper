@@ -1036,7 +1036,24 @@ async def debug_instances(video_id: str = "aqz-KE-bpKQ"):
         specs.append((f"yt-dlp:{','.join(clients)}+impersonate-chrome", clients, "chrome"))
     with ThreadPoolExecutor(max_workers=10) as ex:
         results += list(ex.map(ydl_probe, specs))
-    return {"video_id": vid, "results": results}
+
+    # Why is impersonation unavailable here? And can an impersonated
+    # fetch get past the Invidious anti-bot from this egress IP?
+    diag = {}
+    try:
+        import curl_cffi
+        from curl_cffi import requests as _creq
+        diag["curl_cffi_version"] = getattr(curl_cffi, "__version__", "?")
+        try:
+            r = _creq.get(f"https://yt.chocolatemoo53.com/api/v1/videos/{vid}", impersonate="chrome", timeout=15)
+            diag["invidious_impersonated_status"] = r.status_code
+            if r.status_code == 200:
+                diag["invidious_impersonated_streams"] = len(r.json().get("adaptiveFormats") or [])
+        except Exception as e:
+            diag["invidious_impersonated_error"] = str(e)[:200]
+    except Exception as e:
+        diag["curl_cffi_import_error"] = f"{type(e).__name__}: {e}"[:300]
+    return {"video_id": vid, "results": results, "diag": diag}
 
 
 @app.post("/api/video/direct-stream")
