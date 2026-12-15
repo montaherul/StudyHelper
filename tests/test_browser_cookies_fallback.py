@@ -245,5 +245,60 @@ class TestResolvedFormatsValidation(unittest.TestCase):
         self.assertIsNone(_validated_resolved_formats([{"no_url": 1}, "junk"]))
 
 
+class _FakeUpstreamHeaders:
+    def get(self, name, default=None):
+        return {"Content-Length": "11", "Content-Type": "video/mp4"}.get(name, default)
+
+    def get_content_type(self):
+        return "video/mp4"
+
+
+class _FakeUpstream:
+    status = 206
+    headers = _FakeUpstreamHeaders()
+
+    def __init__(self):
+        self._chunks = [b"hello ", b"world"]
+
+    def read(self, n=-1):
+        return self._chunks.pop(0) if self._chunks else b""
+
+    def close(self):
+        pass
+
+
+class TestProxyDownloadEndpoint(unittest.TestCase):
+    """googlevideo links must download as attachments, not navigate/play."""
+
+    def _client(self):
+        from fastapi.testclient import TestClient
+        from api.index import app
+        return TestClient(app, raise_server_exceptions=False)
+
+    def test_rejects_non_googlevideo_hosts(self):
+        client = self._client()
+        for url in ("https://evil.example.com/x.mp4", "http://rr1---sn-x.googlevideo.com/x", "https://169.254.169.254/"):
+            r = client.get("/api/video/proxy-download", params={"url": url, "filename": "x.mp4"})
+            self.assertEqual(r.status_code, 400, url)
+
+    def test_streams_attachment_for_googlevideo(self):
+        client = self._client()
+        gv_url = "https://rr1---sn-cvh76nl6.googlevideo.com/videoplayback?id=abc"
+        with mock.patch("urllib.request.urlopen", return_value=_FakeUpstream()):
+            r = client.get("/api/video/proxy-download", params={"url": gv_url, "filename": "My Video.mp4"}, headers={"Range": "bytes=0-10"})
+        self.assertEqual(r.status_code, 206)
+        self.assertEqual(r.content, b"hello world")
+        self.assertIn("attachment", r.headers.get("content-disposition", ""))
+        self.assertIn("My Video.mp4", r.headers.get("content-disposition", ""))
+
+    def test_upstream_failure_redirects_to_original(self):
+        client = self._client()
+        gv_url = "https://rr1---sn-cvh76nl6.googlevideo.com/videoplayback?id=abc"
+        with mock.patch("urllib.request.urlopen", side_effect=Exception("403 Forbidden")):
+            r = client.get("/api/video/proxy-download", params={"url": gv_url, "filename": "x.mp4"}, follow_redirects=False)
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(r.headers.get("location"), gv_url)
+
+
 if __name__ == "__main__":
     unittest.main()

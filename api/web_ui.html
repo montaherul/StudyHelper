@@ -2994,6 +2994,20 @@
       };
     }
 
+    // googlevideo ignores the cross-origin `download` attribute (the tab
+    // navigates to rr*.googlevideo.com and plays instead of saving). Route
+    // those URLs through our same-origin proxy, which serves them as
+    // attachments; other hosts keep their direct links.
+    function proxiedDownloadUrl(url, filename) {
+      try {
+        const u = new URL(url);
+        if (u.hostname.endsWith('googlevideo.com')) {
+          return `/api/video/proxy-download?url=${encodeURIComponent(url)}&filename=${encodeURIComponent(filename || 'media.mp4')}`;
+        }
+      } catch (e) { /* fall through to the raw URL */ }
+      return url;
+    }
+
     async function resolveYouTubeViaBrowser(url) {
       const m = String(url || '').match(/(?:youtube\.com\/(?:watch\?.*v=|shorts\/|embed\/|live\/|v\/)|youtu\.be\/)([0-9A-Za-z_-]{11})/);
       if (!m) return null;
@@ -3128,7 +3142,7 @@
               <td><span style="font-size: 11.5px; color: #94A3B8;">${f.vcodec || '-'}/${f.acodec || '-'}</span></td>
               <td>${f.filesize_mb ? f.filesize_mb + ' MB' : '<span style="color: #64748B;">Auto</span>'}</td>
               <td>
-                <a href="${f.url}" download="${sanitizeFilename(data.title)}.${f.ext}" target="_blank" class="btn btn-secondary" style="padding: 4px 10px; font-size: 11.5px;">
+                <a href="${proxiedDownloadUrl(f.url, `${sanitizeFilename(data.title)}.${f.ext}`)}" download="${sanitizeFilename(data.title)}.${f.ext}" target="_blank" class="btn btn-secondary" style="padding: 4px 10px; font-size: 11.5px;">
                   ⚡ Download Stream
                 </a>
               </td>
@@ -3530,7 +3544,7 @@
         progressMsg.innerText = `✅ Direct stream resolved! Downloading at maximum speed...`;
 
         const a = document.createElement('a');
-        a.href = directStreamUrl;
+        a.href = proxiedDownloadUrl(directStreamUrl, filename);
         a.download = filename;
         a.target = '_blank';
         document.body.appendChild(a);
@@ -3569,7 +3583,7 @@
         progressMsg.innerText = `✅ Native audio track ready! Downloading directly...`;
 
         const a = document.createElement('a');
-        a.href = directAudioUrl;
+        a.href = proxiedDownloadUrl(directAudioUrl, filename);
         a.download = filename;
         a.target = '_blank';
         document.body.appendChild(a);
@@ -3689,7 +3703,7 @@
             const primaryFmt = inst._instance_formats.find(f => f.url === primaryUrl);
             const clickDownload = (href, fname) => {
               const a = document.createElement('a');
-              a.href = href; a.download = fname; a.target = '_blank';
+              a.href = proxiedDownloadUrl(href, fname); a.download = fname; a.target = '_blank';
               document.body.appendChild(a); a.click(); document.body.removeChild(a);
             };
             const primaryName = `${sanitizeFilename(inst.title)}.${(primaryFmt && primaryFmt.ext) || container}`;

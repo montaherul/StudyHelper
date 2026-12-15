@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List
 
 from fastapi import FastAPI, Request, HTTPException, Response
-from fastapi.responses import JSONResponse, HTMLResponse, FileResponse
+from fastapi.responses import JSONResponse, HTMLResponse, FileResponse, StreamingResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from pydantic import BaseModel
@@ -1149,6 +1149,72 @@ async def get_direct_stream(req: DirectStreamRequest):
                 cookies_tmp_path.unlink(missing_ok=True)
             except Exception:
                 pass
+
+
+@app.get("/api/video/proxy-download")
+@app.get("/video/proxy-download")
+async def proxy_download(request: Request, url: str, filename: str = "media.mp4"):
+    """
+    Same-origin streaming proxy for googlevideo media URLs.
+
+    A cross-origin <a download> to googlevideo is ignored by browsers
+    (the tab just navigates to rr*.googlevideo.com and plays the media).
+    Serving the bytes from our own origin with
+    `Content-Disposition: attachment` makes the browser save the file.
+    Only https://*.googlevideo.com URLs are proxied (SSRF guard); on
+    upstream errors (e.g. IP-bound instance URLs rejected from this
+    host) we redirect to the original URL so the old behaviour -- media
+    opens in a tab where it can be saved-as -- is preserved.
+    """
+    import urllib.error as _url_err
+    import urllib.request as _url_req
+    from urllib.parse import urlparse as _urlparse
+
+    parsed = _urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host.endswith("googlevideo.com"):
+        raise HTTPException(status_code=400, detail="Only googlevideo stream URLs can be proxied.")
+
+    safe_name = sanitize_filename(Path(filename).name) + ("" if "." in Path(filename).name else ".mp4")
+    upstream_headers = {"User-Agent": DEFAULT_USER_AGENT}
+    range_header = request.headers.get("range")
+    if range_header:
+        upstream_headers["Range"] = range_header
+
+    try:
+        upstream = _url_req.urlopen(_url_req.Request(url, headers=upstream_headers), timeout=60)
+    except Exception:
+        return RedirectResponse(url, status_code=302)
+
+    def _stream():
+        try:
+            while True:
+                chunk = upstream.read(1024 * 256)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
+    resp_headers = {"Content-Disposition": f'attachment; filename="{safe_name}"'}
+    for h in ("Content-Length", "Content-Range", "Accept-Ranges"):
+        v = upstream.headers.get(h)
+        if v:
+            resp_headers[h] = v
+    media_type = "application/octet-stream"
+    try:
+        media_type = upstream.headers.get_content_type() or media_type
+    except Exception:
+        pass
+    return StreamingResponse(
+        _stream(),
+        status_code=getattr(upstream, "status", 200) or 200,
+        headers=resp_headers,
+        media_type=media_type,
+    )
 
 
 @app.post("/api/video/download")
