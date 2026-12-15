@@ -32,7 +32,8 @@ from utils.logger import logger
 from utils.time_utils import seconds_to_hms, parse_timestamp_str
 from video.downloader import (
     VideoDownloader, detect_platform, DEFAULT_USER_AGENT, find_default_cookies_file,
-    apply_cookie_options, extract_info_with_cookie_fallback,
+    apply_cookie_options, extract_info_with_cookie_fallback, extract_info_with_strategies,
+    _http_get_json, _invidious_api_hosts, _piped_api_hosts, _fetch_oembed_info, youtube_video_id,
 )
 from video.ffmpeg_finder import get_ffmpeg_path
 import yt_dlp
@@ -819,7 +820,7 @@ async def analyze_video(req: AnalyzeRequest):
             "Sec-Fetch-Mode": "navigate",
         }
 
-        info = extract_info_with_cookie_fallback(url, ydl_opts)
+        info, resolved_opts = extract_info_with_strategies(url, ydl_opts)
 
         if not info:
             raise HTTPException(status_code=422, detail="Could not extract video stream metadata from this URL.")
@@ -870,6 +871,7 @@ async def analyze_video(req: AnalyzeRequest):
             "availability": availability,
             "available_resolutions": sorted_res,
             "cookies_used": bool(cookies_tmp_path or ydl_opts.get("cookiefile") or ydl_opts.get("cookiesfrombrowser")),
+            "stream_source": resolved_opts.get("_source", "yt-dlp"),
             "platform": platform_meta,
             "direct_stream_url": stream_details.get("direct_stream_url"),
             "direct_audio_url": stream_details.get("direct_audio_url"),
@@ -968,6 +970,42 @@ async def autodetect_cookies():
     }
 
 
+@app.get("/api/video/debug-instances")
+@app.get("/video/debug-instances")
+async def debug_instances(video_id: str = "aqz-KE-bpKQ"):
+    """
+    Diagnostics: probe anonymous resolver instances from this host's egress
+    IP and report per-host status (used to see whether Invidious/Piped are
+    reachable from serverless/datacenter IPs).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    vid = youtube_video_id(video_id) or video_id
+
+    def probe(label, url):
+        try:
+            data = _http_get_json(url, timeout=8.0)
+            if isinstance(data, dict):
+                n = len(data.get("adaptiveFormats") or data.get("videoStreams") or [])
+                return {"source": label, "url": url, "ok": True, "streams": n, "title": (data.get("title") or "")[:60]}
+            return {"source": label, "url": url, "ok": True, "streams": 0}
+        except Exception as e:
+            return {"source": label, "url": url, "ok": False, "error": str(e)[:200]}
+
+    jobs = []
+    for host in _invidious_api_hosts()[:4]:
+        h = host if "://" in host else f"https://{host}"
+        jobs.append((f"invidious:{host}", f"{h.rstrip('/')}/api/v1/videos/{vid}"))
+    for host in _piped_api_hosts()[:6]:
+        jobs.append((f"piped:{host}", f"{host}/streams/{vid}"))
+    jobs.append(("oembed", f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid}&format=json"))
+    jobs.append(("invidious-dash", f"https://yt.chocolatemoo53.com/api/manifest/dash/id/{vid}"))
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(lambda j: probe(j[0], j[1]), jobs))
+    return {"video_id": vid, "results": results}
+
+
 @app.post("/api/video/direct-stream")
 @app.post("/video/direct-stream")
 async def get_direct_stream(req: DirectStreamRequest):
@@ -1006,7 +1044,7 @@ async def get_direct_stream(req: DirectStreamRequest):
             cookies_tmp_path = cookies_tmp
         apply_cookie_options(ydl_opts, cookies_path=cookies_tmp_path, cookies_browser=req.browser_name)
 
-        info = extract_info_with_cookie_fallback(url, ydl_opts)
+        info, resolved_opts = extract_info_with_strategies(url, ydl_opts)
 
         stream_details = extract_stream_urls(info)
         stream_url = stream_details.get("direct_stream_url") or stream_details.get("best_video_url") or info.get("url")
@@ -1020,6 +1058,7 @@ async def get_direct_stream(req: DirectStreamRequest):
             "title": info.get("title"),
             "direct_url": stream_url,
             "audio_url": stream_details.get("direct_audio_url"),
+            "stream_source": resolved_opts.get("_source", "yt-dlp"),
             "suggested_filename": filename
         }
     except Exception as e:

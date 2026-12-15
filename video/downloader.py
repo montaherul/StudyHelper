@@ -416,7 +416,6 @@ def _info_from_invidious(data: Dict[str, Any]) -> Dict[str, Any]:
         "thumbnail": thumbnail,
         "view_count": data.get("viewCount") or 0,
         "formats": formats,
-        "url": f"https://www.youtube.com/watch?v={data.get('videoId') or ''}",
     }
 
 
@@ -477,7 +476,6 @@ def _info_from_piped(data: Dict[str, Any], video_id: str) -> Dict[str, Any]:
         "thumbnail": data.get("thumbnailUrl") or "",
         "view_count": data.get("views") or 0,
         "formats": [f for f in formats if f.get("url")],
-        "url": f"https://www.youtube.com/watch?v={video_id}",
     }
 
 
@@ -512,7 +510,6 @@ def _fetch_oembed_info(video_id: str) -> Optional[Dict[str, Any]]:
             "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
             "view_count": 0,
             "formats": [],
-            "url": f"https://www.youtube.com/watch?v={video_id}",
         }
     except Exception:
         return None
