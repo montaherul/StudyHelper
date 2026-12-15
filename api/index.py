@@ -996,13 +996,46 @@ async def debug_instances(video_id: str = "aqz-KE-bpKQ"):
     for host in _invidious_api_hosts()[:4]:
         h = host if "://" in host else f"https://{host}"
         jobs.append((f"invidious:{host}", f"{h.rstrip('/')}/api/v1/videos/{vid}"))
-    for host in _piped_api_hosts()[:6]:
+    piped_all = _piped_api_hosts() + [
+        "https://pipedapi.leptons.xyz", "https://pipedapi-libre.kavin.rocks",
+        "https://pipedapi.adminforge.de", "https://api.piped.yt",
+        "https://pipedapi.drgns.space", "https://piped-api.codespace.cz",
+        "https://pipedapi.darkness.services", "https://pipedapi.orangenet.cc",
+        "https://piped-api.privacy.com.de",
+    ]
+    for host in list(dict.fromkeys(piped_all))[:14]:
         jobs.append((f"piped:{host}", f"{host}/streams/{vid}"))
     jobs.append(("oembed", f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid}&format=json"))
-    jobs.append(("invidious-dash", f"https://yt.chocolatemoo53.com/api/manifest/dash/id/{vid}"))
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=10) as ex:
         results = list(ex.map(lambda j: probe(j[0], j[1]), jobs))
+
+    # Untried player clients x Chrome TLS impersonation, from this egress IP.
+    def ydl_probe(spec):
+        label, clients, impersonate = spec
+        opts = {
+            "quiet": True, "no_warnings": True, "skip_download": True,
+            "socket_timeout": 15, "noplaylist": True,
+            "extractor_args": {"youtube": {"player_client": clients}},
+        }
+        if impersonate:
+            opts["impersonate"] = impersonate
+        url = f"https://www.youtube.com/watch?v={vid}"
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False) or {}
+            fmts = info.get("formats") or []
+            real = [f for f in fmts if f.get("vcodec") not in (None, "none") and f.get("ext") != "mhtml" and f.get("url")]
+            return {"source": label, "ok": bool(real), "streams": len(real), "title": (info.get("title") or "")[:50]}
+        except Exception as e:
+            return {"source": label, "ok": False, "error": str(e)[:160]}
+
+    specs = []
+    for clients in (["tv_downgraded"], ["web_embedded"], ["android_vr"], ["mweb"], ["visionos"]):
+        specs.append((f"yt-dlp:{','.join(clients)}", clients, None))
+        specs.append((f"yt-dlp:{','.join(clients)}+impersonate-chrome", clients, "chrome"))
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        results += list(ex.map(ydl_probe, specs))
     return {"video_id": vid, "results": results}
 
 
