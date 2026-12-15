@@ -12,10 +12,15 @@ Supports video/audio downloads, clipping, and metadata extraction across:
 - Universal Web Pages (HTML5 video scraping, embedded iframes)
 """
 
+import json
 import os
+import re
 import shutil
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Dict, Any, Optional, Callable, List
 import yt_dlp
@@ -282,6 +287,254 @@ def _strip_browser_cookies(opts: Dict[str, Any], also_mirror_into: Optional[Dict
             target["cookiefile"] = str(Path(default_cookies).resolve())
 
 
+# ================= ANONYMOUS INSTANCE FALLBACK (YouTube) =================
+# From datacenter/serverless egress IPs (e.g. Vercel/AWS Lambda) YouTube
+# login-gates *every* player client ("Sign in to confirm you're not a
+# bot") for most videos -- no client rotation, PO token, or impersonation
+# fixes IP reputation, and the user should not have to supply login
+# cookies just to paste a public link. Public Invidious/Piped instances
+# resolve the same googlevideo stream URLs from their own egress;
+# verified 2026-12: those URLs also download fine from other IPs
+# (HTTP 206 on range requests). Chain: Invidious -> Piped -> oEmbed
+# (metadata-only last resort so analyze still shows the preview).
+
+def _http_get_json(url: str, timeout: float = 12.0) -> Dict[str, Any]:
+    req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def youtube_video_id(url: str) -> Optional[str]:
+    m = re.search(
+        r"(?:youtube\.com/(?:watch\?.*v=|shorts/|embed/|live/|v/)|youtu\.be/)([0-9A-Za-z_-]{11})",
+        url or "",
+    )
+    return m.group(1) if m else None
+
+
+_invidious_hosts_cache: tuple[float, List[str]] = (0.0, [])
+
+
+def _invidious_api_hosts() -> List[str]:
+    """Known-good API-open instance first, then api.invidious.io discovery."""
+    env_hosts = [h.strip() for h in os.environ.get("INVIDIOUS_INSTANCES", "").split(",") if h.strip()]
+    hosts: List[str] = list(dict.fromkeys(env_hosts + ["yt.chocolatemoo53.com"]))
+    global _invidious_hosts_cache
+    ts, cached = _invidious_hosts_cache
+    if cached and time.time() - ts < 600:
+        discovered = cached
+    else:
+        discovered = []
+        try:
+            data = _http_get_json("https://api.invidious.io/instances.json", timeout=5.0)
+            for entry in data if isinstance(data, list) else []:
+                try:
+                    name, info = entry[0], entry[1] or {}
+                    if info.get("type") == "https" and info.get("api"):
+                        discovered.append(name)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        _invidious_hosts_cache = (time.time(), discovered)
+    return list(dict.fromkeys(hosts + discovered))
+
+
+def _piped_api_hosts() -> List[str]:
+    env_hosts = [h.strip().rstrip("/") for h in os.environ.get("PIPED_INSTANCES", "").split(",") if h.strip()]
+    defaults = ["https://pipedapi.kavin.rocks", "https://api.piped.private.coffee", "https://pipedapi.ducks.party"]
+    return list(dict.fromkeys(env_hosts + defaults))
+
+
+def _codec_from_type(type_str: str) -> str:
+    m = re.search(r'codecs="([^"]+)"', type_str or "")
+    return m.group(1).split(",")[0].strip() if m else ""
+
+
+def _height_from_resolution(resolution: Optional[str], quality_label: Optional[str] = None) -> int:
+    for txt in (resolution or "", quality_label or ""):
+        m = re.match(r"(\d+)", txt.strip())
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def _info_from_invidious(data: Dict[str, Any]) -> Dict[str, Any]:
+    formats: List[Dict[str, Any]] = []
+    seen = set()
+
+    def add(fmt_data, progressive=False):
+        url = fmt_data.get("url")
+        type_str = fmt_data.get("type") or ""
+        if not url:
+            return
+        itag = str(fmt_data.get("itag") or "")
+        height = _height_from_resolution(fmt_data.get("resolution"), fmt_data.get("qualityLabel"))
+        key = (itag, height, type_str.split(";")[0])
+        if key in seen:
+            return
+        seen.add(key)
+        is_audio = type_str.startswith("audio/")
+        codec = _codec_from_type(type_str) or fmt_data.get("encoding") or ""
+        ext = (fmt_data.get("container") or type_str.split("/")[ -1].split(";")[0] or "mp4").strip()
+        bitrate = float(fmt_data.get("bitrate") or 0)
+        formats.append({
+            "format_id": itag,
+            "url": url,
+            "ext": ext,
+            "vcodec": "none" if is_audio else (codec or "avc1"),
+            "acodec": "none" if not is_audio and not progressive else (
+                codec if is_audio else (fmt_data.get("audioEncoding") or "mp4a")
+            ),
+            "height": height or None,
+            "width": None,
+            "fps": fmt_data.get("fps"),
+            "abr": round(bitrate / 1000, 1) if is_audio and bitrate else None,
+            "filesize": int(fmt_data["size"]) if str(fmt_data.get("size") or "").isdigit() else None,
+            "format_note": fmt_data.get("qualityLabel") or fmt_data.get("resolution") or ext,
+            "protocol": "https",
+        })
+
+    for f in data.get("formatStreams") or []:
+        add(f, progressive=True)
+    for f in data.get("adaptiveFormats") or []:
+        add(f)
+
+    thumbs = data.get("videoThumbnails") or []
+    thumbnail = ""
+    if thumbs:
+        best = max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
+        thumbnail = best.get("url") or ""
+
+    return {
+        "id": data.get("videoId") or "",
+        "title": data.get("title") or "Untitled Media",
+        "duration": float(data.get("lengthSeconds") or 0),
+        "uploader": data.get("author") or "Unknown Creator",
+        "channel": data.get("author") or "",
+        "description": (data.get("description") or "")[:500],
+        "thumbnail": thumbnail,
+        "view_count": data.get("viewCount") or 0,
+        "formats": formats,
+        "url": f"https://www.youtube.com/watch?v={data.get('videoId') or ''}",
+    }
+
+
+def _fetch_invidious_info(video_id: str) -> Optional[Dict[str, Any]]:
+    for host in _invidious_api_hosts()[:4]:
+        try:
+            host = host if "://" in host else f"https://{host}"
+            data = _http_get_json(f"{host.rstrip('/')}/api/v1/videos/{video_id}", timeout=12.0)
+            info = _info_from_invidious(data)
+            if _has_downloadable_formats(info):
+                logger.info(f"YouTube fallback via Invidious {host}: {video_id}")
+                return info
+        except Exception as e:
+            logger.debug(f"Invidious {host} failed for {video_id}: {e}")
+            continue
+    return None
+
+
+def _info_from_piped(data: Dict[str, Any], video_id: str) -> Dict[str, Any]:
+    formats: List[Dict[str, Any]] = []
+    for f in data.get("videoStreams") or []:
+        mime = f.get("mimeType") or "video/mp4"
+        formats.append({
+            "format_id": f.get("quality") or "",
+            "url": f.get("url"),
+            "ext": mime.split("/")[-1].split(";")[0],
+            "vcodec": f.get("codec") or "avc1",
+            "acodec": "none" if f.get("videoOnly") else "mp4a",
+            "height": f.get("height") or _height_from_resolution(f.get("quality")),
+            "fps": f.get("fps"),
+            "abr": None,
+            "filesize": None,
+            "format_note": f.get("quality") or "",
+            "protocol": "https",
+        })
+    for f in data.get("audioStreams") or []:
+        mime = f.get("mimeType") or "audio/mp4"
+        formats.append({
+            "format_id": f.get("quality") or "",
+            "url": f.get("url"),
+            "ext": mime.split("/")[-1].split(";")[0],
+            "vcodec": "none",
+            "acodec": f.get("codec") or "mp4a",
+            "height": None,
+            "fps": None,
+            "abr": None,
+            "filesize": None,
+            "format_note": f.get("quality") or "",
+            "protocol": "https",
+        })
+    return {
+        "id": video_id,
+        "title": data.get("title") or "Untitled Media",
+        "duration": float(data.get("duration") or 0),
+        "uploader": data.get("uploader") or "Unknown Creator",
+        "channel": data.get("uploader") or "",
+        "description": (data.get("description") or "")[:500],
+        "thumbnail": data.get("thumbnailUrl") or "",
+        "view_count": data.get("views") or 0,
+        "formats": [f for f in formats if f.get("url")],
+        "url": f"https://www.youtube.com/watch?v={video_id}",
+    }
+
+
+def _fetch_piped_info(video_id: str) -> Optional[Dict[str, Any]]:
+    for host in _piped_api_hosts()[:3]:
+        try:
+            data = _http_get_json(f"{host}/streams/{video_id}", timeout=10.0)
+            info = _info_from_piped(data, video_id)
+            if _has_downloadable_formats(info):
+                logger.info(f"YouTube fallback via Piped {host}: {video_id}")
+                return info
+        except Exception as e:
+            logger.debug(f"Piped {host} failed for {video_id}: {e}")
+            continue
+    return None
+
+
+def _fetch_oembed_info(video_id: str) -> Optional[Dict[str, Any]]:
+    """Metadata-only last resort (no streams): analyze still succeeds."""
+    try:
+        data = _http_get_json(
+            f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json",
+            timeout=8.0,
+        )
+        return {
+            "id": video_id,
+            "title": data.get("title") or "Untitled Media",
+            "duration": 0,
+            "uploader": data.get("author_name") or "Unknown Creator",
+            "channel": data.get("author_name") or "",
+            "description": "",
+            "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            "view_count": 0,
+            "formats": [],
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+        }
+    except Exception:
+        return None
+
+
+def fetch_anonymous_youtube_info(url: str) -> Optional[tuple[Dict[str, Any], str]]:
+    """(info, source) from Invidious/Piped, or metadata-only oEmbed info."""
+    video_id = youtube_video_id(url)
+    if not video_id:
+        return None
+    info = _fetch_invidious_info(video_id)
+    if info:
+        return info, "invidious"
+    info = _fetch_piped_info(video_id)
+    if info:
+        return info, "piped"
+    info = _fetch_oembed_info(video_id)
+    if info:
+        return info, "oembed"
+    return None
+
+
 def extract_info_with_strategies(url: str, ydl_opts: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """
     extract_info() with cookie-DB fallback and, for YouTube, player-client
@@ -335,6 +588,20 @@ def extract_info_with_strategies(url: str, ydl_opts: Dict[str, Any]) -> tuple[Di
             logger.warning(f"YouTube client strategy {strategy!r} returned no downloadable formats for {url}; trying next strategy")
             continue
         return info, opts
+
+    if is_yt:
+        # Every player client was login-gated from this egress IP (typical
+        # on Vercel/AWS). Fall back to anonymous instances -- paste-and-go,
+        # no login cookies needed -- before giving up.
+        anonymous = fetch_anonymous_youtube_info(url)
+        if anonymous is not None:
+            anon_info, source = anonymous
+            anon_opts = dict(ydl_opts)
+            anon_opts["_source"] = source
+            if _has_downloadable_formats(anon_info):
+                return anon_info, anon_opts
+            if fallback_info is None:
+                fallback_info, fallback_opts = anon_info, anon_opts
 
     if fallback_info is not None:
         return fallback_info, fallback_opts or dict(ydl_opts)
@@ -526,6 +793,165 @@ def detect_platform(url: str) -> Dict[str, Any]:
         "tag": "Universal Web Video",
         "tip": "Universal web video stream. Compatible with cookies authentication across all websites."
     }
+
+
+def _pick_instance_formats(info: Dict[str, Any], mode: str, format_preset: str, container: str):
+    """(video_fmt, audio_fmt) best pair from instance/piped-style formats."""
+    formats = [f for f in (info.get("formats") or []) if f.get("url")]
+    videos = [f for f in formats if (f.get("vcodec") or "none") != "none" and f.get("ext") != "mhtml"]
+    audios = [f for f in formats if (f.get("vcodec") or "none") == "none" and (f.get("acodec") or "none") != "none"]
+    progressive = [f for f in videos if (f.get("acodec") or "none") != "none"]
+
+    target_height = None
+    m = re.match(r"(\d+)p", format_preset or "")
+    if m:
+        target_height = int(m.group(1))
+
+    def height_ok(f):
+        return target_height is None or (f.get("height") or 0) <= target_height
+
+    if mode == "audio":
+        pool = audios or progressive
+        pool.sort(key=lambda f: (f.get("abr") or 0), reverse=True)
+        return (None, pool[0] if pool else None)
+
+    # Video: prefer container-native pair, highest (<= target) resolution.
+    want_video_ext = "webm" if (container or "").lower() == "webm" else "mp4"
+    want_audio_ext = "webm" if want_video_ext == "webm" else "m4a"
+    vpool = [f for f in videos if height_ok(f)] or videos
+    vpool.sort(key=lambda f: (
+        0 if (f.get("ext") or "") == want_video_ext else 1,
+        -(f.get("height") or 0),
+        -(f.get("abr") or 0),
+    ))
+    apool = sorted(audios, key=lambda f: (0 if (f.get("ext") or "") == want_audio_ext else 1, -(f.get("abr") or 0)))
+    video_fmt = vpool[0] if vpool else None
+    audio_fmt = apool[0] if apool else None
+    if video_fmt is not None and (video_fmt.get("acodec") or "none") != "none":
+        audio_fmt = None  # progressive single-file format
+    if video_fmt is None and progressive:
+        video_fmt = progressive[0]
+        audio_fmt = None
+    return video_fmt, audio_fmt
+
+
+def _download_url_to_file(url: str, dest: Path, progress_callback=None, label: str = "media") -> Path:
+    req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
+    done = 0
+    with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as out:
+        total = int(resp.headers.get("Content-Length") or 0)
+        while True:
+            chunk = resp.read(1024 * 256)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            if progress_callback and total:
+                progress_callback(10.0 + 70.0 * done / total, f"Downloading {label}: {done // (1024 * 1024)}/{total // (1024 * 1024)} MB")
+    return dest
+
+
+def download_from_instance_info(
+    info: Dict[str, Any],
+    output_dir: Path | str,
+    mode: str = "video",
+    format_preset: str = "best_mp4",
+    container: str = "mp4",
+    start_time: Optional[float | str] = None,
+    end_time: Optional[float | str] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Path:
+    """
+    Download/mux/convert formats resolved via Invidious/Piped (direct
+    googlevideo URLs) with plain HTTP + FFmpeg -- used when yt-dlp itself
+    is login-gated from this host's IP. Mirrors download_media modes.
+    """
+    import subprocess
+
+    out_dir = ensure_dir(output_dir)
+    ffmpeg_bin = get_ffmpeg_path()
+    title = sanitize_filename(info.get("title") or "video")
+    start_sec = parse_timestamp_str(str(start_time)) if isinstance(start_time, str) else start_time
+    end_sec = parse_timestamp_str(str(end_time)) if isinstance(end_time, str) else end_time
+    is_clip = mode == "clip" or (start_sec and float(start_sec) > 0) or (end_sec and float(end_sec) > 0)
+    base = f"{title}_clip" if is_clip else title
+
+    video_fmt, audio_fmt = _pick_instance_formats(info, "audio" if mode == "audio" else "video", format_preset, container)
+    if not video_fmt and not audio_fmt:
+        raise RuntimeError("No downloadable formats in anonymous-instance response.")
+
+    if progress_callback:
+        progress_callback(15.0, "Downloading anonymous-instance stream...")
+    tmp_video = tmp_audio = None
+    if video_fmt:
+        tmp_video = _download_url_to_file(video_fmt["url"], out_dir / f".{base}.video{'.' + (video_fmt.get('ext') or 'mp4')}", progress_callback, "video")
+    if audio_fmt:
+        tmp_audio = _download_url_to_file(audio_fmt["url"], out_dir / f".{base}.audio{'.' + (audio_fmt.get('ext') or 'm4a')}", progress_callback, "audio")
+
+    try:
+        if mode == "audio":
+            target = audio_fmt or video_fmt
+            codec_map = {
+                "mp3_320": (".mp3", ["-codec:a", "libmp3lame", "-b:a", "320k"]),
+                "mp3_192": (".mp3", ["-codec:a", "libmp3lame", "-b:a", "192k"]),
+                "m4a": (".m4a", ["-codec:a", "aac", "-b:a", "192k"]),
+                "aac": (".m4a", ["-codec:a", "aac", "-b:a", "192k"]),
+                "wav": (".wav", ["-codec:a", "pcm_s16le"]),
+                "flac": (".flac", ["-codec:a", "flac"]),
+            }
+            ext, codec_args = codec_map.get(format_preset, (".mp3", ["-codec:a", "libmp3lame", "-b:a", "192k"]))
+            final = out_dir / f"{base}{ext}"
+            src = tmp_audio or tmp_video
+            subprocess.run([ffmpeg_bin, "-y", "-i", str(src), *codec_args, str(final)], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+            return final
+
+        target_container = (container or "mp4").lower()
+        ext = ".mkv" if target_container == "mkv" else ".webm" if target_container == "webm" else ".mp4"
+        merged = out_dir / f"{base}{ext}"
+        if tmp_video and tmp_audio:
+            subprocess.run([ffmpeg_bin, "-y", "-i", str(tmp_video), "-i", str(tmp_audio),
+                            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", str(merged)], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+        elif tmp_video:
+            if tmp_video.suffix.lower() == ext:
+                shutil.copy2(tmp_video, merged)
+            else:
+                subprocess.run([ffmpeg_bin, "-y", "-i", str(tmp_video), "-c", "copy", str(merged)], check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+        elif tmp_audio:
+            shutil.copy2(tmp_audio, merged)
+        else:
+            raise RuntimeError("Anonymous-instance download produced no media file.")
+
+        if is_clip:
+            clipped = out_dir / f"{base}_trimmed{ext}"
+            cmd = [ffmpeg_bin, "-y"]
+            if start_sec:
+                cmd += ["-ss", str(float(start_sec))]
+            cmd += ["-i", str(merged)]
+            if end_sec and start_sec and float(end_sec) > float(start_sec):
+                cmd += ["-t", str(float(end_sec) - float(start_sec))]
+            elif end_sec and not start_sec:
+                cmd += ["-to", str(float(end_sec))]
+            cmd += ["-c", "copy", str(clipped)]
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+            if r.returncode != 0 or not clipped.exists() or clipped.stat().st_size == 0:
+                cmd[-3:] = ["-c:v", "libx264", "-c:a", "aac", str(clipped)]
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+            merged.unlink(missing_ok=True)
+            merged = clipped
+
+        if progress_callback:
+            progress_callback(100.0, f"Downloaded: {merged.name}")
+        return merged
+    finally:
+        for tmp in (tmp_video, tmp_audio):
+            if tmp:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
 
 class VideoDownloader:
@@ -845,7 +1271,21 @@ class VideoDownloader:
                              "format", "merge_output_format", "format_sort")
             }
             probe_opts.update({"quiet": True, "skip_download": True})
-            _, resolved_opts = extract_info_with_strategies(url, probe_opts)
+            probe_info, resolved_opts = extract_info_with_strategies(url, probe_opts)
+            if resolved_opts.get("_source") in ("invidious", "piped"):
+                # yt-dlp is login-gated from this IP; download the resolved
+                # anonymous-instance stream URLs directly instead.
+                return download_from_instance_info(
+                    probe_info, out_dir, mode=mode, format_preset=format_preset,
+                    container=container, start_time=start_time, end_time=end_time,
+                    progress_callback=progress_callback,
+                )
+            if resolved_opts.get("_source") == "oembed":
+                raise RuntimeError(
+                    "Could not resolve a downloadable stream for this YouTube video "
+                    "from this server (YouTube bot check) and no anonymous instance "
+                    "was reachable. Please retry later."
+                )
             for key in ("extractor_args", "remote_components", "js_runtimes", "cookiefile", "cookiesfrombrowser"):
                 if key in resolved_opts:
                     ydl_opts[key] = resolved_opts[key]

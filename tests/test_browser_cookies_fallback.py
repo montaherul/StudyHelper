@@ -124,6 +124,76 @@ class _RotatingFakeYDL:
         raise Exception("Sign in to confirm you're not a bot. Use --cookies-from-browser")
 
 
+SAMPLE_INVIDIOUS = {
+    "videoId": "aqz-KE-bpKQ",
+    "title": "Big Buck Bunny",
+    "author": "Blender",
+    "lengthSeconds": 635,
+    "viewCount": 123,
+    "description": "desc",
+    "videoThumbnails": [{"url": "https://img/max.jpg", "width": 1280, "height": 720}],
+    "adaptiveFormats": [
+        {"itag": "140", "type": 'audio/mp4; codecs="mp4a.40.2"', "encoding": "aac",
+         "container": "m4a", "bitrate": "130992", "url": "https://example.com/a.m4a"},
+        {"itag": "140", "type": 'audio/mp4; codecs="mp4a.40.2"', "encoding": "aac",
+         "container": "m4a", "bitrate": "130992", "url": "https://example.com/a-dup.m4a"},
+        {"itag": "136", "type": 'video/mp4; codecs="avc1.4D401F"', "encoding": "h264",
+         "container": "mp4", "resolution": "720p", "qualityLabel": "720p", "fps": 30,
+         "bitrate": "2000000", "url": "https://example.com/v720.mp4"},
+        {"itag": "135", "type": 'video/mp4; codecs="avc1.4D401E"', "encoding": "h264",
+         "container": "mp4", "resolution": "480p", "qualityLabel": "480p", "fps": 30,
+         "bitrate": "1000000", "url": "https://example.com/v480.mp4"},
+    ],
+    "formatStreams": [],
+}
+
+
+class TestAnonymousInstanceFallback(unittest.TestCase):
+    def test_invidious_mapping(self):
+        info = downloader._info_from_invidious(SAMPLE_INVIDIOUS)
+        self.assertEqual(info["title"], "Big Buck Bunny")
+        self.assertEqual(info["duration"], 635.0)
+        # Duplicate itag entries de-duplicated
+        self.assertEqual(len(info["formats"]), 3)
+        by_itag = {f["format_id"]: f for f in info["formats"]}
+        self.assertEqual(by_itag["140"]["vcodec"], "none")
+        self.assertEqual(by_itag["136"]["height"], 720)
+        self.assertEqual(by_itag["136"]["vcodec"], "avc1.4D401F")
+
+    def test_pick_formats_respects_preset_height(self):
+        info = downloader._info_from_invidious(SAMPLE_INVIDIOUS)
+        video, audio = downloader._pick_instance_formats(info, "video", "480p", "mp4")
+        self.assertEqual(video["format_id"], "135")
+        self.assertEqual(audio["format_id"], "140")
+        video, audio = downloader._pick_instance_formats(info, "audio", "mp3_192", "mp4")
+        self.assertIsNone(video)
+        self.assertEqual(audio["format_id"], "140")
+
+    def test_fallback_when_all_clients_bot_checked(self):
+        anon = downloader._info_from_invidious(SAMPLE_INVIDIOUS)
+
+        def bot_ydl(opts):
+            raise Exception("Sign in to confirm you're not a bot. Use --cookies-from-browser")
+
+        class BotYDL:
+            def __init__(self, opts):
+                self.opts = opts
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+            def extract_info(self, url, download=False):
+                bot_ydl(self.opts)
+
+        with mock.patch.object(downloader.yt_dlp, "YoutubeDL", BotYDL), \
+                mock.patch.object(downloader, "fetch_anonymous_youtube_info", return_value=(anon, "invidious")):
+            info, resolved = extract_info_with_strategies(
+                "https://www.youtube.com/watch?v=aqz-KE-bpKQ", {}
+            )
+        self.assertEqual(info["title"], "Big Buck Bunny")
+        self.assertEqual(resolved.get("_source"), "invidious")
+
+
 class TestYouTubeClientRotation(unittest.TestCase):
     def test_rotation_finds_jsless_client_without_login(self):
         _RotatingFakeYDL.attempts = []
